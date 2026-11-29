@@ -42,7 +42,11 @@ dependencies {
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)
+    implementation(libs.okhttp)
+    // Gson이 끌어오는 컴파일 검사용 주석 라이브러리는 앱에 필요 없다.
+    implementation(libs.gson) { exclude(group = "com.google.errorprone") }
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.okhttp.mockwebserver)
 }

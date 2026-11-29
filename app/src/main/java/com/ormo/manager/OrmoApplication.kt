@@ -1,0 +1,33 @@
+package com.ormo.manager
+
+import android.app.Application
+import com.ormo.manager.auth.AuthGateway
+import com.ormo.manager.auth.FakeAuthGateway
+import com.ormo.manager.auth.KeystoreSessionStore
+import com.ormo.manager.auth.ServerAuthGateway
+import com.ormo.manager.auth.SessionManager
+import com.ormo.manager.network.ApiClient
+import com.ormo.manager.network.ServerConfig
+import com.ormo.manager.service.InMemoryServiceStatusSource
+import okhttp3.HttpUrl.Companion.toHttpUrl
+
+/** 화면이 다시 만들어져도 하나만 있어야 하는 것을 여기서 만든다. */
+class OrmoApplication : Application() {
+
+    /** 점검 · 로그인 만료 · 업데이트 상태. 백엔드를 붙일 때 서버가 알려주는 구현으로 바꾼다. */
+    val serviceStatus = InMemoryServiceStatusSource()
+
+    val authGateway: AuthGateway by lazy {
+        if (ServerConfig.USE_SERVER_LOGIN) serverAuthGateway() else FakeAuthGateway()
+    }
+
+    private fun serverAuthGateway(): AuthGateway {
+        val baseUrl = ServerConfig.BASE_URL.toHttpUrl()
+        val sessions = SessionManager(
+            store = KeystoreSessionStore(this),
+            refreshApi = ApiClient(baseUrl),
+            onExpired = { serviceStatus.update { it.copy(sessionExpired = true) } },
+        )
+        return ServerAuthGateway(ApiClient(baseUrl, accessToken = sessions::accessToken), sessions)
+    }
+}

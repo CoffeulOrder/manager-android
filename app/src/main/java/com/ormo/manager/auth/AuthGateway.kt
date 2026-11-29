@@ -35,4 +35,10 @@ interface AuthGateway {
     suspend fun changePasswordWithCurrent(currentPassword: String, newPassword: String): Result<PasswordChangeResult>
 
     suspend fun logout()
+
+    /** 저장해 둔 로그인이 있으면 그 매장 이름. 없거나 서버를 쓰지 않으면 null */
+    val storeName: String? get() = null
+
+    /** 저장해 둔 로그인이 아직 유효한지 서버에 확인한다. */
+    suspend fun verifySession() {}
 }

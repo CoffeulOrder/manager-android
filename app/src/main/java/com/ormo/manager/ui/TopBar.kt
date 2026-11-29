@@ -47,6 +47,7 @@ enum class ManagerTab(val titleRes: Int) {
 fun TopBar(
     selectedTab: ManagerTab,
     onSelectTab: (ManagerTab) -> Unit,
+    storeName: String? = null,
     pendingCount: Int,
     now: Long,
     soundOff: Boolean,
@@ -70,7 +71,7 @@ fun TopBar(
             modifier = Modifier.weight(1f),
         ) {
             Text(
-                text = stringResource(R.string.store_name),
+                text = storeName ?: stringResource(R.string.store_name),
                 style = OrmoType.BodyLgSemibold,
                 color = OrmoColors.TextOnFill,
                 maxLines = 1,

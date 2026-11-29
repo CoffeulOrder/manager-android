@@ -67,6 +67,26 @@ class LoginViewModelTest {
     }
 
     @Test
+    fun savedLogin_opensDirectly_checksItOnce_andForgetsStoreOnLogout() {
+        var checks = 0
+        val gateway = object : AuthGateway by FakeAuthGateway() {
+            override val storeName: String? = "범석관점"
+
+            override suspend fun verifySession() {
+                checks += 1
+            }
+        }
+
+        val vm = viewModel(gateway)
+
+        assertEquals(AuthStep.SIGNED_IN, vm.uiState.value.step)
+        assertEquals("범석관점", vm.uiState.value.storeName)
+        assertEquals(1, checks)
+        vm.logout()
+        assertEquals(LoginUiState(), vm.uiState.value)
+    }
+
+    @Test
     fun emptyInput_isNotSent() {
         val vm = viewModel()
         vm.login(" ", password)

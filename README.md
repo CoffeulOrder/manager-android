@@ -3,11 +3,11 @@
 대학교 안 카페 주문 앱 "ORMO"의 **점주용 태블릿 앱**입니다.
 주문 접수·거절·환불, 영업 상태, 메뉴 관리, 매출, 설정을 다룹니다.
 
-> **⚠️ 아직 서버에 연결되어 있지 않습니다. 이 상태로는 매장에서 사용할 수 없습니다.**
+> **⚠️ 주문·메뉴·매출은 아직 서버에 연결되어 있지 않습니다. 이 상태로는 매장에서 사용할 수 없습니다.**
 > - 고객의 주문이 들어오지 않습니다. 화면의 주문·메뉴·지난 매출은 앱에 넣어 둔 예시 값입니다.
 > - **환불·거절·자동 취소를 해도 돈이 돌아가지 않습니다.** 결제 취소를 아무 데도 요청하지 않고 성공으로 처리합니다.
-> - 로그인은 아무 아이디·비밀번호나 통과합니다.
-> - 모든 데이터는 앱 메모리에만 있어 앱을 다시 켜면 처음 값으로 돌아갑니다.
+> - 로그인은 기본값으로 아무 아이디·비밀번호나 통과합니다. 서버 로그인은 켜야 동작합니다([로그인 연동](#로그인-연동)).
+> - 주문·메뉴 같은 데이터는 앱 메모리에만 있어 앱을 다시 켜면 처음 값으로 돌아갑니다.
 >
 > 붙여야 할 곳은 [서버 연동](#서버-연동), 배포 전에 정리할 것은 [출시 전 확인할 것](#출시-전-확인할-것)을 보세요.
 
@@ -131,7 +131,12 @@
 화면 하단에 항상 보이는 푸터(통신판매중개자 고지)에 표시됩니다. 항목 라벨은 `res/values/strings.xml`의 `biz_*`에 있습니다.
 
 ## 서버 연동
-네트워크를 붙일 때 `AndroidManifest.xml`에 `INTERNET` 권한을 추가하세요.
+서버와 맞출 항목과 작업 순서는 [docs/BE-화면-차이.md](docs/BE-화면-차이.md)에 있습니다.
+
+### 통신 기반
+- `network/ApiClient.kt`: 요청을 보내고 공통 응답을 풉니다. 실패는 `ApiException`(서버 거절 / 응답 없음 / 읽을 수 없는 응답)입니다.
+- `network/ServerConfig.kt`: 서버 주소(HTTPS)와 서버 로그인 스위치. 키와 비밀값은 앱에 두지 않습니다.
+- **서버를 부르는 것은 로그인·토큰 갱신·로그아웃뿐이고, 그것도 스위치를 켰을 때만입니다.**
 
 ### 결제 취소
 - 인터페이스: `payment/PaymentGateway.kt` — `suspend fun cancel(orderId, reason, amount): Result<Unit>`
@@ -141,17 +146,26 @@
 - **포트원 API 시크릿·키는 앱에 넣지 않습니다.**
 - 거절·환불은 "결제 취소 성공 → 상태 변경" 순서입니다.
 
-### 로그인
+### 로그인 연동
+**켜는 법:** 백엔드에서 직원 테스트 계정을 받은 뒤 `network/ServerConfig.kt`의 `USE_SERVER_LOGIN`을 `true`로 바꿔 실행합니다.
+
 - 인터페이스: `auth/AuthGateway.kt` — `login`, `changePassword`(첫 로그인), `changePasswordWithCurrent`(설정), `logout`.
   `login`은 `Success(firstLogin)` / `Rejected` / `Locked(retryAfterSeconds)`를 돌려주고, 통신 오류는 `Result.failure`입니다.
   `changePasswordWithCurrent`는 `Changed` / `WrongCurrent`를 돌려줍니다. 현재 비밀번호를 여러 번 틀릴 때의 제한은
   서버가 정하며, 앱에는 따로 잠금 화면이 없습니다.
-- 교체 지점: `MainActivity.kt`의 `FakeAuthGateway()` 한 줄.
-- 토큰 저장, 30일 로그인 유지, 저장된 토큰으로 바로 들어가기는 아직 없습니다.
-- 틀린 횟수와 잠금 시간은 서버가 셉니다. 비밀번호는 앱에 저장하지 않습니다.
+- 구현: `auth/ServerAuthGateway.kt`(서버) / `auth/FakeAuthGateway.kt`(임시). 고르는 곳은 `OrmoApplication.kt`입니다.
+- 토큰은 Android Keystore 키로 암호화해 저장합니다(`auth/KeystoreSessionStore.kt`). 비밀번호는 저장하지 않습니다.
+- 저장된 로그인이 있으면 바로 들어가고, 그때 토큰을 한 번 갱신합니다. 서버가 갱신을 거절하면 `다시 로그인해 주세요`
+  창을 띄우고, 인터넷이 끊겼거나 서버가 응답하지 않으면 로그인을 유지합니다.
+- 로그인 응답의 첫 매장 이름을 상단에 표시합니다(매장마다 계정 하나). 틀린 횟수와 잠금 시간은 서버가 셉니다.
+- 요청이 401로 거절되면 토큰을 갱신해 다시 보내는 처리(`SessionManager.authenticator()`)는 만들어 두었고,
+  다음 API(영업 상태)부터 연결합니다.
+- **서버에 없는 것:** 첫 로그인 구분과 비밀번호 변경. 서버 로그인에서는 첫 로그인 화면이 나오지 않고,
+  설정의 `비밀번호 바꾸기`는 "바꾸지 못했어요"로 끝납니다.
 
 ### 점검 · 만료 · 업데이트 상태
-`service/ServiceStatus.kt`의 `ServiceStatusSource`를 구현해 `MainActivity.kt`의 `InMemoryServiceStatusSource()`와 바꿉니다.
+`service/ServiceStatus.kt`의 `ServiceStatusSource`를 구현해 `OrmoApplication.kt`의 `InMemoryServiceStatusSource()`와 바꿉니다.
+로그인 만료는 서버 로그인을 켜면 이미 전달됩니다.
 
 ### 그 밖에 서버로 옮겨야 하는 것
 | 대상 | 지금 위치 |
@@ -169,7 +183,7 @@
 ### 서버 연동 전에 화면 확인하기
 | 화면 | 방법 |
 |---|---|
-| 로그인 실패 | 아이디에 `fail` |
+| 로그인 실패 (이 표의 로그인 항목은 임시 로그인일 때) | 아이디에 `fail` |
 | 5번 실패(30초 잠금) | 아이디 `fail`로 5번 |
 | 첫 로그인 · 비밀번호 바꾸기 | 앱을 켠 뒤 첫 로그인 |
 | 설정에서 현재 비밀번호 틀림 | 현재 비밀번호 칸에 `fail` |
@@ -182,6 +196,7 @@
 
 ## 출시 전 확인할 것
 - [ ] 서버 연동(위 항목). 특히 결제 취소
+- [ ] `ServerConfig.USE_SERVER_LOGIN`을 `true`로
 - [ ] 임시 코드 제거: `auth/FakeAuthGateway.kt`, `payment/FakePaymentGateway.kt`, `data/MockOrders.kt`, `data/MockSales.kt`,
       메뉴 초기값, `OrderViewModel`의 `addTestOrder()`·`cancelByCustomerForTest()`, `InMemoryServiceStatusSource`와 테스트 버튼 3개(지금도 release 빌드에는 안 보임)
 - [ ] 사업자 정보 자리표시자 채우기
@@ -195,13 +210,13 @@
 ```
 domain/   주문·메뉴·옵션·영업시간·매출 모델과 규칙, 사업자 정보, 금액·시간 포맷
 data/     OrderRepository, MenuRepository, 예시 데이터
-network/  인터넷 연결 상태
+network/  서버 통신, 인터넷 연결 상태
 service/  점검·로그인 만료·업데이트 상태
 payment/  PaymentGateway와 임시 구현
-auth/     AuthGateway와 임시 구현
+auth/     AuthGateway(서버·임시 구현), 로그인 토큰 보관·갱신
 ui/       화면과 ViewModel, theme/(Figma 색·글자 토큰)
 ```
 
 ## 테스트
 `app/src/test` — 상태 전이 표(전수 검사), 주문 처리 흐름, 영업 상태, 메뉴·옵션(품절·추가·수정·삭제),
-로그인과 비밀번호 규칙, 점검·만료·업데이트, 불러오기, 고객 취소, 인터넷 끊김, 2차 비밀번호, 영업시간, 매출 계산, 스낵바 쌓기, 금액·시간 포맷.
+로그인과 비밀번호 규칙, 서버 통신, 로그인 토큰 갱신·로그아웃, 점검·만료·업데이트, 불러오기, 고객 취소, 인터넷 끊김, 2차 비밀번호, 영업시간, 매출 계산, 스낵바 쌓기, 금액·시간 포맷.

@@ -74,6 +74,7 @@ fun ManagerScreen(
     salesViewModel: SalesViewModel,
     photoStore: LocalMenuPhotoStore,
     loginViewModel: LoginViewModel,
+    storeName: String?,
     businessInfo: BusinessInfo,
     onLogout: () -> Unit,
 ) {
@@ -329,6 +330,7 @@ fun ManagerScreen(
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
                 TopBar(
+                    storeName = storeName,
                     selectedTab = tab,
                     onSelectTab = {
                         if (it == ManagerTab.SALES && tab != ManagerTab.SALES) {

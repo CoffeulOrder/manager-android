@@ -17,12 +17,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.ormo.manager.auth.FakeAuthGateway
 import com.ormo.manager.data.InMemorySalesSource
 import com.ormo.manager.data.LocalMenuPhotoStore
 import com.ormo.manager.domain.ORMO_BUSINESS_INFO
 import com.ormo.manager.network.connectivityFlow
-import com.ormo.manager.service.InMemoryServiceStatusSource
 import com.ormo.manager.ui.AuthScreen
 import com.ormo.manager.ui.AuthStep
 import com.ormo.manager.ui.LoginViewModel
@@ -50,8 +48,9 @@ class MainActivity : ComponentActivity() {
         volumeControlStream = AudioManager.STREAM_MUSIC
         setContent {
             OrmoTheme {
-                // 백엔드를 붙일 때 FakeAuthGateway를 실제 구현으로 바꾼다.
-                val loginViewModel: LoginViewModel = viewModel { LoginViewModel(FakeAuthGateway()) }
+                val app = application as OrmoApplication
+                // 서버 로그인 여부는 ServerConfig.USE_SERVER_LOGIN
+                val loginViewModel: LoginViewModel = viewModel { LoginViewModel(app.authGateway) }
                 val auth by loginViewModel.uiState.collectAsStateWithLifecycle()
                 if (auth.step != AuthStep.SIGNED_IN) {
                     AuthScreen(viewModel = loginViewModel, businessInfo = ORMO_BUSINESS_INFO)
@@ -60,9 +59,7 @@ class MainActivity : ComponentActivity() {
                     val viewModel: OrderViewModel = viewModel(factory = OrderViewModel.Factory)
                     val pinViewModel: PinViewModel = viewModel { PinViewModel() }
                     val settingsViewModel: SettingsViewModel = viewModel { SettingsViewModel() }
-                    // 백엔드를 붙일 때 InMemoryServiceStatusSource를 실제 구현으로 바꾼다.
-                    val serviceViewModel: ServiceViewModel =
-                        viewModel { ServiceViewModel(InMemoryServiceStatusSource()) }
+                    val serviceViewModel: ServiceViewModel = viewModel { ServiceViewModel(app.serviceStatus) }
                     // 백엔드를 붙일 때 InMemorySalesSource를 실제 구현으로 바꾼다.
                     val salesViewModel: SalesViewModel = viewModel { SalesViewModel(InMemorySalesSource()) }
                     // 백엔드를 붙일 때 사진 올리기 구현으로 바꾼다.
@@ -79,6 +76,7 @@ class MainActivity : ComponentActivity() {
                         salesViewModel = salesViewModel,
                         photoStore = photoStore,
                         loginViewModel = loginViewModel,
+                        storeName = auth.storeName,
                         businessInfo = ORMO_BUSINESS_INFO,
                         onLogout = loginViewModel::logout,
                     )
