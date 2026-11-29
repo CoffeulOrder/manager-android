@@ -5,6 +5,7 @@ import com.ormo.manager.data.InMemoryOrderRepository
 import com.ormo.manager.data.OrderRepository
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
+import com.ormo.manager.data.TransitionResult
 import com.ormo.manager.domain.AUTO_CANCEL_MILLIS
 import com.ormo.manager.domain.MenuCategory
 import com.ormo.manager.domain.MenuItem
@@ -25,6 +26,8 @@ import com.ormo.manager.payment.PaymentGateway
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -35,6 +38,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -170,7 +174,7 @@ class OrderViewModelTest {
         assertEquals(BoardLoad.SLOW, vm.uiState.value.load)
 
         server.failure = null
-        advanceTimeBy(OrderViewModel.STORE_LOAD_RETRY_MILLIS)
+        advanceTimeBy(OrderViewModel.LOAD_RETRY_MILLIS)
 
         assertEquals(BoardLoad.DONE, vm.uiState.value.load)
         assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
@@ -306,6 +310,148 @@ class OrderViewModelTest {
         gate.complete(Unit)
 
         assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+    }
+
+    // ---- 서버 주문 ----
+
+    private class RemoteOrders(var server: List<Order> = emptyList()) : OrderRepository {
+        private val state = MutableStateFlow<List<Order>>(emptyList())
+        var reachable = true
+        var refreshes = 0
+
+        override val isRemote = true
+        override val orders: StateFlow<List<Order>> = state
+        override fun get(orderNo: String) = state.value.firstOrNull { it.orderNo == orderNo }
+
+        override suspend fun refresh(): Boolean {
+            refreshes += 1
+            if (reachable) state.value = server
+            return reachable
+        }
+
+        override fun add(order: Order) = Unit
+
+        override fun transition(
+            orderNo: String,
+            to: OrderStatus,
+            rejectReason: RejectReason?,
+            soldOutMenus: List<String>,
+        ) = TransitionResult.NOT_ALLOWED
+    }
+
+    private fun remoteViewModel(orders: RemoteOrders) =
+        OrderViewModel(repository = orders, paymentGateway = gateway, clock = { now })
+
+    @Test
+    fun serverOrders_existingOnesAreQuiet_laterOnesAlert() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+
+        vm.reload()
+        assertEquals(1, vm.uiState.value.pending.size)
+        assertEquals(0, vm.uiState.value.newOrderCount)
+
+        orders.server = listOf(order("a"), order("b"))
+        now += OrderViewModel.BOARD_POLL_MILLIS - 1
+        vm.onTick()
+        assertEquals("3초가 되기 전에는 다시 묻지 않는다", 1, orders.refreshes)
+        now += 1
+        vm.onTick()
+
+        assertEquals(2, vm.uiState.value.pending.size)
+        assertEquals(1, vm.uiState.value.newOrderCount)
+    }
+
+    @Test
+    fun serverOrders_customerCancelIsAnnounced() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+
+        orders.server = listOf(order("a", status = OrderStatus.CUSTOMER_CANCELED))
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+
+        assertEquals(listOf<OrderEvent>(OrderEvent.CustomerCanceled(PICKUP_NO)), events)
+        vm.onAccept("a")
+        assertTrue(vm.uiState.value.dialog is OrderDialog.CustomerCanceled)
+    }
+
+    @Test
+    fun serverOrders_actionsAreNotPretended() = runTest {
+        val orders = RemoteOrders(
+            listOf(
+                order("a"),
+                order("b", status = OrderStatus.ACCEPTED),
+                order("c", status = OrderStatus.READY),
+                order("d", status = OrderStatus.COMPLETED),
+            ),
+        )
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+
+        vm.onAccept("a")
+        vm.onRejectClick("a")
+        vm.onCooked("b")
+        vm.onPickedUp("c")
+        vm.onRefundClick("d")
+
+        assertEquals(List(5) { OrderEvent.NotConnectedYet }, events)
+        assertNull(vm.uiState.value.dialog)
+        assertNull(vm.uiState.value.undo)
+        assertTrue(gateway.calls.isEmpty())
+    }
+
+    @Test
+    fun serverOrders_areNeverAutoCanceledByTheApp() = runTest {
+        val orders = RemoteOrders(listOf(order("a", createdAt = START - AUTO_CANCEL_MILLIS)))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onTick()
+
+        assertEquals(OrderStatus.REQUESTED, vm.status("a"))
+        assertTrue(gateway.calls.isEmpty())
+    }
+
+    @Test
+    fun serverOrders_closingWithPendingIsBlocked() = runTest {
+        val vm = remoteViewModel(RemoteOrders(listOf(order("a"))))
+        val events = collectEvents(vm)
+        vm.reload()
+
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+        vm.onCancelPendingAndClose()
+
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        assertNull(vm.uiState.value.storeDialog)
+        assertEquals(listOf<OrderEvent>(OrderEvent.NotConnectedYet), events)
+    }
+
+    @Test
+    fun serverOrders_staleBoardIsShownAsDisconnected() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.reachable = false
+
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+        assertFalse("잠깐의 실패는 알리지 않는다", vm.uiState.value.offline)
+        now = START + OrderViewModel.BOARD_STALE_MILLIS
+        vm.onTick()
+        assertTrue(vm.uiState.value.offline)
+        assertEquals("받아 둔 주문은 남긴다", 1, vm.uiState.value.pending.size)
+
+        orders.reachable = true
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+        assertFalse(vm.uiState.value.offline)
+        assertEquals(OrderEvent.Reconnected, events.last())
     }
 
     // ---- 접수 대기 ----

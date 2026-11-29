@@ -45,7 +45,8 @@ data class Order(
     val orderNo: String,
     /** 화면에 크게 보여주는 픽업 번호. 예: 30 */
     val pickupNo: Int,
-    val pickupMethod: PickupMethod,
+    /** null이면 서버가 아직 알려주지 않는다(B2). */
+    val pickupMethod: PickupMethod?,
     val customerNickname: String,
     val lines: List<OrderLine>,
     val totalPrice: Int,

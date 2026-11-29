@@ -264,10 +264,12 @@ private fun PendingCard(order: Order, now: Long, actions: BoardActions, offline:
 
 @Composable
 private fun PreparingCard(order: Order, now: Long, actions: BoardActions, offline: Boolean) {
-    val minutes = elapsedMinutes(order.acceptedAt ?: order.updatedAt, now).toInt()
+    // 수락한 시각을 모르면(B6) 비워 둔다.
+    val minutes = order.acceptedAt?.let { elapsedMinutes(it, now).toInt() }
     OrderCard(
         order = order,
         statusText = when {
+            minutes == null -> ""
             minutes < 1 -> stringResource(R.string.elapsed_just_now)
             minutes < 60 -> stringResource(R.string.elapsed_minutes, minutes)
             else -> stringResource(R.string.elapsed_hours, minutes / 60)
@@ -287,13 +289,15 @@ private fun PreparingCard(order: Order, now: Long, actions: BoardActions, offlin
 
 @Composable
 private fun ReadyCard(order: Order, now: Long, actions: BoardActions, offline: Boolean) {
-    val readyAt = order.readyAt ?: order.updatedAt
-    val overdue = now - readyAt >= NO_SHOW_MILLIS
-    val minutes = elapsedMinutes(readyAt, now).toInt()
+    // 조리 완료 시각을 모르면(B6) 경과 시간과 [정리하기]를 보이지 않는다.
+    val readyAt = order.readyAt
+    val overdue = readyAt != null && now - readyAt >= NO_SHOW_MILLIS
+    val minutes = readyAt?.let { elapsedMinutes(it, now).toInt() }
     OrderCard(
         order = order,
         statusText = when {
             overdue -> stringResource(R.string.pickup_overdue)
+            minutes == null -> ""
             minutes < 1 -> stringResource(R.string.ready_just_now)
             else -> stringResource(R.string.ready_minutes, minutes)
         },

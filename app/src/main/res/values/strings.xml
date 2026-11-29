@@ -413,6 +413,8 @@
     <string name="snackbar_auto_canceled">%1$d번 주문이 자동으로 취소됐어요</string>
     <string name="snackbar_refunded">%1$d번 주문 %2$s을 환불했어요</string>
     <string name="snackbar_payment_failed">%1$d번 주문을 처리하지 못했어요</string>
+    <!-- 주문 처리 API를 연결하기 전에만 쓴다. 연결하면 지운다. -->
+    <string name="snackbar_not_connected">주문 처리는 아직 준비 중이에요</string>
     <string name="snackbar_store_failed">영업 상태를 바꾸지 못했어요</string>
 
     <!-- 하단 사업자 정보 (통신판매중개자 고지) -->

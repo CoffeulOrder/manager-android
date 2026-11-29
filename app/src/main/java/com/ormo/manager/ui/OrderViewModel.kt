@@ -148,6 +148,9 @@ sealed interface OrderEvent {
     /** 접수 대기를 고객이 취소했다. 환불은 서버가 하므로 매장에서 할 일은 없다. */
     data class CustomerCanceled(val pickupNo: Int) : OrderEvent
 
+    /** 서버 주문의 처리는 아직 연결 전이다. */
+    data object NotConnectedYet : OrderEvent
+
     /** 서버가 영업 상태를 바꾸지 않았다. [OrderViewModel.STORE_RETRY_KEY]로 다시 시도할 수 있다. */
     data class StoreChangeFailed(val serverMessage: String?) : OrderEvent
 
@@ -183,6 +186,15 @@ class OrderViewModel(
     private var syncingStore = false
     private var nextAutoReopen = 0L
     private var autoReopenFailed = false
+
+    /** 처음 받아 오는 중에는 이미 있던 주문을 새 주문으로 알리지 않는다. */
+    private var firstLoad = false
+    private var nextBoardPoll = 0L
+    private var pollingBoard = false
+    private var lastBoardSuccess = 0L
+
+    /** 서버가 한동안 주문 목록을 주지 않았다. 화면의 주문이 지금 것이 아닐 수 있다. */
+    private val boardStale = MutableStateFlow(false)
 
     /** 이보다 먼저 끝난 주문은 오늘 내역에 보이지 않는다. 영업을 시작할 때 그날의 시작으로 옮긴다. */
     private val historyFrom = MutableStateFlow(0L)
@@ -230,7 +242,7 @@ class OrderViewModel(
                     .filter { it.status == OrderStatus.REQUESTED && it.orderNo !in knownOrderNos }
                     .map { it.orderNo }
                 knownOrderNos += orders.map { it.orderNo }
-                if (arrived.isNotEmpty()) {
+                if (arrived.isNotEmpty() && !firstLoad) {
                     arrivalSeq += 1
                     unseen.value = unseen.value + arrived
                 }
@@ -270,6 +282,7 @@ class OrderViewModel(
                 storeDialog = store.dialog,
             )
         }.combine(connected) { state, isConnected -> state.copy(offline = !isConnected) }
+            .combine(boardStale) { state, stale -> state.copy(offline = state.offline || stale) }
             .combine(load) { state, load -> state.copy(load = load, offline = state.offline || load == BoardLoad.SLOW) }
             .combine(historyFrom) { state, from ->
                 state.copy(history = state.history.filter { (it.closedAt ?: it.updatedAt) >= from })
@@ -283,6 +296,7 @@ class OrderViewModel(
         underMaintenance = active
         if (!active) {
             nextStoreSync = 0
+            nextBoardPoll = 0
             return
         }
         dialog.value = null
@@ -305,9 +319,13 @@ class OrderViewModel(
                 load.value = BoardLoad.SLOW
             }
             delay(extraDelayMillis)
+            firstLoad = repository.isRemote
             repository.load()
-            // 영업 상태를 받기 전에는 보드를 열지 않는다. 상태를 모른 채 주문을 처리하지 않게 한다.
-            while (underMaintenance || !fetchStoreStatus()) delay(STORE_LOAD_RETRY_MILLIS)
+            // 영업 상태와 주문을 받기 전에는 보드를 열지 않는다.
+            while (underMaintenance || !fetchStoreStatus() || !repository.refresh()) delay(LOAD_RETRY_MILLIS)
+            knownOrderNos += repository.orders.value.map { it.orderNo }
+            firstLoad = false
+            onBoardReceived()
             slowness.cancel()
             val wasSlow = load.value == BoardLoad.SLOW
             load.value = BoardLoad.DONE
@@ -323,6 +341,7 @@ class OrderViewModel(
         connected.value = isConnected
         if (isConnected) {
             nextStoreSync = 0
+            nextBoardPoll = 0
             emit(OrderEvent.Reconnected)
         } else {
             // 되돌리기 시간 안의 "조리 완료"는 아직 보내지 않았으므로 취소한다.
@@ -334,7 +353,7 @@ class OrderViewModel(
     private fun blockedOffline(forOrders: Boolean = true): Boolean {
         // 점검 화면이 대신 보이고 있으므로 따로 알리지 않는다.
         if (underMaintenance) return true
-        if (connected.value && load.value != BoardLoad.SLOW) return false
+        if (connected.value && !boardStale.value && load.value != BoardLoad.SLOW) return false
         emit(OrderEvent.BlockedOffline(forOrders))
         return true
     }
@@ -494,7 +513,8 @@ class OrderViewModel(
     fun onCancelPendingAndClose() {
         if (store.value.dialog !is StoreDialog.CloseWithPending) return
         store.value = store.value.copy(dialog = null)
-        if (blockedOffline()) return
+        // 서버의 접수 대기를 거절하지 못하는 동안에는 남겨 둔 채 마감하지 않는다.
+        if (blockedOffline() || notConnectedYet()) return
         val waiting = repository.orders.value.filter { it.status == OrderStatus.REQUESTED }
         viewModelScope.launch {
             var allCanceled = true
@@ -595,7 +615,7 @@ class OrderViewModel(
     fun onAccept(orderNo: String) {
         if (blockedOffline()) return
         markSeen(orderNo)
-        if (showIfCanceledByCustomer(orderNo)) return
+        if (showIfCanceledByCustomer(orderNo) || notConnectedYet()) return
         val order = repository.get(orderNo) ?: return
         if (order.status == OrderStatus.REQUESTED && isExpired(order)) {
             dialog.value = OrderDialog.Expired(order)
@@ -610,7 +630,7 @@ class OrderViewModel(
     fun onRejectClick(orderNo: String) {
         if (blockedOffline()) return
         markSeen(orderNo)
-        if (showIfCanceledByCustomer(orderNo)) return
+        if (showIfCanceledByCustomer(orderNo) || notConnectedYet()) return
         val order = repository.get(orderNo) ?: return
         if (!OrderTransitions.canTransition(order.status, OrderStatus.REJECTED)) return
         dialog.value = OrderDialog.Reject(order)
@@ -648,6 +668,9 @@ class OrderViewModel(
 
         if (!connected.value) return
         syncStoreIfDue()
+        pollBoardIfDue()
+        // 서버 주문의 자동 취소와 환불은 서버가 한다(B3). 앱에서 취소한 것처럼 바꾸지 않는다.
+        if (repository.isRemote) return
 
         repository.orders.value
             .filter { it.status == OrderStatus.REQUESTED && isExpired(it) && it.orderNo !in failedAutoCancels }
@@ -659,6 +682,36 @@ class OrderViewModel(
                 }
                 autoCancel(order)
             }
+    }
+
+    private fun pollBoardIfDue() {
+        if (!repository.isRemote || pollingBoard || clock() < nextBoardPoll) return
+        pollingBoard = true
+        nextBoardPoll = clock() + BOARD_POLL_MILLIS
+        viewModelScope.launch {
+            if (repository.refresh()) {
+                onBoardReceived()
+            } else if (clock() - lastBoardSuccess >= BOARD_STALE_MILLIS) {
+                boardStale.value = true
+                onUndoCooked()
+            }
+            pollingBoard = false
+        }
+    }
+
+    private fun onBoardReceived() {
+        lastBoardSuccess = clock()
+        nextBoardPoll = clock() + BOARD_POLL_MILLIS
+        if (boardStale.value) {
+            boardStale.value = false
+            if (connected.value) emit(OrderEvent.Reconnected)
+        }
+    }
+
+    private fun notConnectedYet(): Boolean {
+        if (!repository.isRemote) return false
+        emit(OrderEvent.NotConnectedYet)
+        return true
     }
 
     private fun isExpired(order: Order) = clock() - order.createdAt >= AUTO_CANCEL_MILLIS
@@ -677,7 +730,7 @@ class OrderViewModel(
 
     /** 조리 완료: 카드는 바로 옮기고, 10초 뒤에 확정한다. */
     fun onCooked(orderNo: String) {
-        if (blockedOffline()) return
+        if (blockedOffline() || notConnectedYet()) return
         // 10초 안에 다른 카드를 처리하면 앞 건은 바로 확정한다.
         commitReady()
         val order = repository.get(orderNo) ?: return
@@ -708,7 +761,7 @@ class OrderViewModel(
     // ---- 픽업 대기 -----------------------------------------------------------------------
 
     fun onPickedUp(orderNo: String) {
-        if (blockedOffline()) return
+        if (blockedOffline() || notConnectedYet()) return
         if (undo.value?.orderNo == orderNo) commitReady()
         val order = repository.get(orderNo) ?: return
         if (repository.transition(orderNo, OrderStatus.COMPLETED) == TransitionResult.APPLIED) {
@@ -717,7 +770,7 @@ class OrderViewModel(
     }
 
     fun onNoShowClick(orderNo: String) {
-        if (blockedOffline()) return
+        if (blockedOffline() || notConnectedYet()) return
         val order = repository.get(orderNo) ?: return
         if (!canMarkNoShow(order)) return
         dialog.value = OrderDialog.NoShow(order)
@@ -742,7 +795,7 @@ class OrderViewModel(
     // ---- 환불 (픽업 완료 · 미수령, 전액) ----------------------------------------------------
 
     fun onRefundClick(orderNo: String) {
-        if (blockedOffline()) return
+        if (blockedOffline() || notConnectedYet()) return
         val order = repository.get(orderNo) ?: return
         if (!OrderTransitions.canTransition(order.status, OrderStatus.REFUNDED)) return
         dialog.value = OrderDialog.Refund(order)
@@ -776,7 +829,7 @@ class OrderViewModel(
 
     /** 예시 주문 1건을 접수 대기에 추가한다. 나중에 이 함수와 푸터의 버튼만 지우면 된다. */
     fun addTestOrder() {
-        if (blockedOffline()) return
+        if (blockedOffline() || notConnectedYet()) return
         // 잠시 중지·마감 중에는 서버가 새 주문을 막는 것처럼 받지 않는다.
         if (store.value.status != StoreStatus.Open) {
             emit(OrderEvent.OrdersNotAccepted)
@@ -800,7 +853,7 @@ class OrderViewModel(
 
     /** 가장 오래된 접수 대기를 [delayMillis] 뒤에 고객이 취소한 것처럼 바꾼다. */
     fun cancelByCustomerForTest(delayMillis: Long = 0) {
-        if (blockedOffline()) return
+        if (blockedOffline() || notConnectedYet()) return
         val target = repository.orders.value
             .filter { it.status == OrderStatus.REQUESTED }
             .minByOrNull { it.createdAt } ?: return
@@ -878,7 +931,9 @@ class OrderViewModel(
         const val CANCELED_CARD_MILLIS = 5_000L
         const val STORE_RETRY_KEY = "store-status"
         const val STORE_SYNC_MILLIS = 30_000L
-        const val STORE_LOAD_RETRY_MILLIS = 3_000L
+        const val LOAD_RETRY_MILLIS = 3_000L
+        const val BOARD_POLL_MILLIS = 3_000L
+        const val BOARD_STALE_MILLIS = 15_000L
         const val AUTO_REOPEN_RETRY_MILLIS = 10_000L
         private const val SKELETON_AFTER_MILLIS = 1_000L
         private const val SLOW_AFTER_MILLIS = 10_000L
@@ -891,7 +946,8 @@ class OrderViewModel(
             initializer {
                 val now = System.currentTimeMillis()
                 OrderViewModel(
-                    repository = InMemoryOrderRepository(MockOrders.initialOrders(now)),
+                    repository = (this[APPLICATION_KEY] as OrmoApplication).orderRepository
+                        ?: InMemoryOrderRepository(MockOrders.initialOrders(now)),
                     // 실제 연동 시 여기서 BE 호출 구현으로 교체한다. (README 참고)
                     paymentGateway = FakePaymentGateway(),
                     menuRepository = InMemoryMenuRepository(MockMenus.initial, MockOptions.initial),
