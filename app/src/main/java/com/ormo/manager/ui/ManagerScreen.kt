@@ -297,6 +297,11 @@ fun ManagerScreen(
                 OrderEvent.Reconnected -> showSnack(resources.getString(R.string.snackbar_reconnected))
                 OrderEvent.NotConnectedYet ->
                     showSnack(resources.getString(R.string.snackbar_not_connected), critical = true)
+                is OrderEvent.OrderActionFailed -> showSnack(
+                    event.serverMessage ?: resources.getString(R.string.snackbar_payment_failed, event.pickupNo),
+                    critical = true,
+                    retryOrderNo = event.orderNo,
+                )
                 is OrderEvent.StoreChangeFailed -> showSnack(
                     event.serverMessage ?: resources.getString(R.string.snackbar_store_failed),
                     critical = true,

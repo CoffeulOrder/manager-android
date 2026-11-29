@@ -6,12 +6,14 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.ormo.manager.OrmoApplication
+import com.ormo.manager.data.ActionResult
 import com.ormo.manager.data.InMemoryMenuRepository
 import com.ormo.manager.data.InMemoryOrderRepository
 import com.ormo.manager.data.MockMenus
 import com.ormo.manager.data.MockOptions
 import com.ormo.manager.data.RemovedMenu
 import com.ormo.manager.data.MockOrders
+import com.ormo.manager.data.OrderAction
 import com.ormo.manager.data.OrderRepository
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
@@ -148,8 +150,11 @@ sealed interface OrderEvent {
     /** 접수 대기를 고객이 취소했다. 환불은 서버가 하므로 매장에서 할 일은 없다. */
     data class CustomerCanceled(val pickupNo: Int) : OrderEvent
 
-    /** 서버 주문의 처리는 아직 연결 전이다. */
+    /** 서버 주문에서 아직 연결하지 않은 처리(거절 · 미수령 · 환불) */
     data object NotConnectedYet : OrderEvent
+
+    /** 서버에 보낸 처리가 실패했다. [OrderViewModel.retry]로 다시 보낼 수 있다. */
+    data class OrderActionFailed(val orderNo: String, val pickupNo: Int, val serverMessage: String?) : OrderEvent
 
     /** 서버가 영업 상태를 바꾸지 않았다. [OrderViewModel.STORE_RETRY_KEY]로 다시 시도할 수 있다. */
     data class StoreChangeFailed(val serverMessage: String?) : OrderEvent
@@ -219,6 +224,12 @@ class OrderViewModel(
 
     private var arrivalSeq = 0
 
+    /** 서버에 처리를 보내고 답을 기다리는 주문 */
+    private val sending = mutableSetOf<String>()
+
+    /** 조리 완료를 보내는 중인 주문 → 누른 시각. 답이 올 때까지 픽업 대기에 보여준다. */
+    private val sendingReady = MutableStateFlow<Map<String, Long>>(emptyMap())
+
     /** 고객이 취소해 곧 보드에서 뺄 주문. 그동안은 접수 대기에 취소된 모습으로 남긴다. */
     private val leaving = MutableStateFlow<Set<String>>(emptySet())
 
@@ -246,8 +257,10 @@ class OrderViewModel(
                     arrivalSeq += 1
                     unseen.value = unseen.value + arrived
                 }
+                // 처리를 보내는 중인 주문은 답을 받은 곳에서 창으로 알린다.
                 val canceled = orders.filter {
-                    it.status == OrderStatus.CUSTOMER_CANCELED && it.orderNo in waitingOrderNos
+                    it.status == OrderStatus.CUSTOMER_CANCELED && it.orderNo in waitingOrderNos &&
+                        it.orderNo !in sending
                 }
                 waitingOrderNos = requestedNos(orders)
                 canceled.forEach(::onCanceledByCustomer)
@@ -257,11 +270,16 @@ class OrderViewModel(
 
     val uiState: StateFlow<OrderUiState> =
         combine(
-            repository.orders, dialog, undo, combine(unseen, leaving, ::Pair), store,
-        ) { stored, dialog, undo, (unseen, leaving), store ->
-            // 되돌릴 수 있는 동안에도 카드는 바로 픽업 대기에 보여준다.
+            repository.orders, dialog, combine(undo, sendingReady, ::Pair), combine(unseen, leaving, ::Pair), store,
+        ) { stored, dialog, (undo, sendingReady), (unseen, leaving), store ->
+            // 되돌릴 수 있는 동안과 보내는 동안에도 카드는 바로 픽업 대기에 보여준다.
             val orders = stored.map {
-                if (it.orderNo == undo?.orderNo) it.copy(status = OrderStatus.READY, readyAt = undo.movedAt) else it
+                val movedAt = if (it.orderNo == undo?.orderNo) undo.movedAt else sendingReady[it.orderNo]
+                if (movedAt != null && it.status == OrderStatus.ACCEPTED) {
+                    it.copy(status = OrderStatus.READY, readyAt = movedAt)
+                } else {
+                    it
+                }
             }
             fun column(status: OrderStatus) = orders.filter { it.status == status }.sortedBy { it.createdAt }
             OrderUiState(
@@ -615,8 +633,15 @@ class OrderViewModel(
     fun onAccept(orderNo: String) {
         if (blockedOffline()) return
         markSeen(orderNo)
-        if (showIfCanceledByCustomer(orderNo) || notConnectedYet()) return
+        if (showIfCanceledByCustomer(orderNo)) return
         val order = repository.get(orderNo) ?: return
+        if (repository.isRemote) {
+            // 서버에 자동 취소가 없어(B3) 10분이 지났어도 수락을 보낸다.
+            if (order.status == OrderStatus.REQUESTED) {
+                send(order, OrderAction.ACCEPT) { emit(OrderEvent.Accepted(order.pickupNo)) }
+            }
+            return
+        }
         if (order.status == OrderStatus.REQUESTED && isExpired(order)) {
             dialog.value = OrderDialog.Expired(order)
             autoCancel(order)
@@ -708,6 +733,47 @@ class OrderViewModel(
         }
     }
 
+    /**
+     * 서버에 [actions]를 차례로 보낸다. 서버가 받아들인 뒤에 [onDone]을 부르고,
+     * 답이 올 때까지 같은 주문은 다시 보내지 않는다.
+     */
+    private fun send(order: Order, vararg actions: OrderAction, onDone: () -> Unit = {}) {
+        val orderNo = order.orderNo
+        if (!sending.add(orderNo)) return
+        viewModelScope.launch {
+            var result: ActionResult = ActionResult.Done
+            var remaining = actions.toList()
+            while (result == ActionResult.Done && remaining.isNotEmpty()) {
+                result = repository.send(orderNo, remaining.first())
+                if (result == ActionResult.Done) remaining = remaining.drop(1)
+            }
+            val canceled = repository.get(orderNo)?.takeIf { it.status == OrderStatus.CUSTOMER_CANCELED }
+            when {
+                canceled != null -> {
+                    // 고객이 먼저 취소했다(F9). 알림 대신 창으로 알린다.
+                    waitingOrderNos = waitingOrderNos - orderNo
+                    failedRequests.remove(orderNo)
+                    dialog.value = OrderDialog.CustomerCanceled(canceled)
+                }
+                result is ActionResult.Failed -> {
+                    val left = remaining.toTypedArray()
+                    failedRequests[orderNo] = {
+                        repository.get(orderNo)?.let { send(it, *left, onDone = onDone) }
+                    }
+                    emit(OrderEvent.OrderActionFailed(orderNo, order.pickupNo, result.serverMessage))
+                    // 서버의 지금 상태를 바로 다시 받는다.
+                    nextBoardPoll = 0
+                }
+                else -> {
+                    failedRequests.remove(orderNo)
+                    onDone()
+                }
+            }
+            sending.remove(orderNo)
+            sendingReady.value = sendingReady.value - orderNo
+        }
+    }
+
     private fun notConnectedYet(): Boolean {
         if (!repository.isRemote) return false
         emit(OrderEvent.NotConnectedYet)
@@ -730,7 +796,7 @@ class OrderViewModel(
 
     /** 조리 완료: 카드는 바로 옮기고, 10초 뒤에 확정한다. */
     fun onCooked(orderNo: String) {
-        if (blockedOffline() || notConnectedYet()) return
+        if (blockedOffline() || orderNo in sending) return
         // 10초 안에 다른 카드를 처리하면 앞 건은 바로 확정한다.
         commitReady()
         val order = repository.get(orderNo) ?: return
@@ -754,19 +820,42 @@ class OrderViewModel(
     private fun commitReady() {
         val waiting = undo.value ?: return
         undoJob?.cancel()
-        repository.transition(waiting.orderNo, OrderStatus.READY)
+        if (repository.isRemote) {
+            val order = repository.get(waiting.orderNo)
+            if (order?.status == OrderStatus.ACCEPTED) {
+                sendingReady.value = sendingReady.value + (order.orderNo to waiting.movedAt)
+                send(order, OrderAction.READY)
+            }
+        } else {
+            repository.transition(waiting.orderNo, OrderStatus.READY)
+        }
         undo.value = null
     }
 
     // ---- 픽업 대기 -----------------------------------------------------------------------
 
     fun onPickedUp(orderNo: String) {
-        if (blockedOffline() || notConnectedYet()) return
+        if (blockedOffline()) return
+        if (repository.isRemote) return pickUpRemote(orderNo)
         if (undo.value?.orderNo == orderNo) commitReady()
         val order = repository.get(orderNo) ?: return
         if (repository.transition(orderNo, OrderStatus.COMPLETED) == TransitionResult.APPLIED) {
             emit(OrderEvent.PickedUp(order.pickupNo))
         }
+    }
+
+    private fun pickUpRemote(orderNo: String) {
+        val order = repository.get(orderNo) ?: return
+        val done: () -> Unit = { emit(OrderEvent.PickedUp(order.pickupNo)) }
+        val waiting = undo.value?.takeIf { it.orderNo == orderNo }
+        if (waiting == null) {
+            if (order.status == OrderStatus.READY) send(order, OrderAction.COMPLETE, onDone = done)
+            return
+        }
+        // 되돌리기 시간 안이면 조리 완료부터 차례로 보낸다.
+        onUndoCooked()
+        sendingReady.value = sendingReady.value + (orderNo to waiting.movedAt)
+        send(order, OrderAction.READY, OrderAction.COMPLETE, onDone = done)
     }
 
     fun onNoShowClick(orderNo: String) {
