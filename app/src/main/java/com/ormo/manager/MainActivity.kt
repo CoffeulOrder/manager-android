@@ -49,7 +49,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             OrmoTheme {
                 val app = application as OrmoApplication
-                // 서버 로그인 여부는 ServerConfig.USE_SERVER_LOGIN
+                // 서버를 쓸지는 ServerConfig.USE_SERVER
                 val loginViewModel: LoginViewModel = viewModel { LoginViewModel(app.authGateway) }
                 val auth by loginViewModel.uiState.collectAsStateWithLifecycle()
                 if (auth.step != AuthStep.SIGNED_IN) {

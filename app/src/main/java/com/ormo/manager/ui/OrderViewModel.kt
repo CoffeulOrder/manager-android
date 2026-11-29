@@ -1,9 +1,11 @@
 package com.ormo.manager.ui
 
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.ormo.manager.OrmoApplication
 import com.ormo.manager.data.InMemoryMenuRepository
 import com.ormo.manager.data.InMemoryOrderRepository
 import com.ormo.manager.data.MockMenus
@@ -11,6 +13,8 @@ import com.ormo.manager.data.MockOptions
 import com.ormo.manager.data.RemovedMenu
 import com.ormo.manager.data.MockOrders
 import com.ormo.manager.data.OrderRepository
+import com.ormo.manager.data.RemoteStoreStatus
+import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.data.TransitionResult
 import com.ormo.manager.domain.businessDayStartOf
 import com.ormo.manager.domain.AUTO_CANCEL_MILLIS
@@ -24,6 +28,7 @@ import com.ormo.manager.domain.PauseReason
 import com.ormo.manager.domain.RefundReason
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.domain.StoreStatus
+import com.ormo.manager.network.ApiException
 import com.ormo.manager.payment.FakePaymentGateway
 import com.ormo.manager.payment.PaymentGateway
 import kotlinx.coroutines.Job
@@ -143,6 +148,9 @@ sealed interface OrderEvent {
     /** 접수 대기를 고객이 취소했다. 환불은 서버가 하므로 매장에서 할 일은 없다. */
     data class CustomerCanceled(val pickupNo: Int) : OrderEvent
 
+    /** 서버가 영업 상태를 바꾸지 않았다. [OrderViewModel.STORE_RETRY_KEY]로 다시 시도할 수 있다. */
+    data class StoreChangeFailed(val serverMessage: String?) : OrderEvent
+
     /** [OrderViewModel.retry]로 다시 시도할 수 있다. */
     data class PaymentCancelFailed(val orderNo: String, val pickupNo: Int) : OrderEvent
 }
@@ -153,6 +161,8 @@ class OrderViewModel(
     private val clock: () -> Long = System::currentTimeMillis,
     private val menuRepository: InMemoryMenuRepository = InMemoryMenuRepository(),
     private val zone: ZoneId = ZoneId.systemDefault(),
+    /** null이면 영업 상태를 앱 안에서만 바꾼다(서버를 쓰지 않을 때). */
+    private val storeGateway: StoreGateway? = null,
 ) : ViewModel() {
 
     /** 매출 계산에 쓰는 전체 주문 */
@@ -163,6 +173,16 @@ class OrderViewModel(
     private val dialog = MutableStateFlow<OrderDialog?>(null)
     private val undo = MutableStateFlow<UndoState?>(null)
     private val store = MutableStateFlow(StoreState())
+
+    /** 서버에 영업 상태 변경을 보내고 답을 기다리는 중 */
+    private var changingStore = false
+
+    /** 여기서 바꾼 횟수. 그 전에 물어본 상태는 늦게 와도 버린다. */
+    private var storeChanges = 0
+    private var nextStoreSync = 0L
+    private var syncingStore = false
+    private var nextAutoReopen = 0L
+    private var autoReopenFailed = false
 
     /** 이보다 먼저 끝난 주문은 오늘 내역에 보이지 않는다. 영업을 시작할 때 그날의 시작으로 옮긴다. */
     private val historyFrom = MutableStateFlow(0L)
@@ -261,7 +281,10 @@ class OrderViewModel(
     /** 점검 중에는 아무것도 보내지 않는다. 열려 있던 창과 알림음도 거둔다. */
     fun onMaintenanceChange(active: Boolean) {
         underMaintenance = active
-        if (!active) return
+        if (!active) {
+            nextStoreSync = 0
+            return
+        }
         dialog.value = null
         store.value = store.value.copy(dialog = null)
         onUndoCooked()
@@ -283,6 +306,8 @@ class OrderViewModel(
             }
             delay(extraDelayMillis)
             repository.load()
+            // 영업 상태를 받기 전에는 보드를 열지 않는다. 상태를 모른 채 주문을 처리하지 않게 한다.
+            while (underMaintenance || !fetchStoreStatus()) delay(STORE_LOAD_RETRY_MILLIS)
             slowness.cancel()
             val wasSlow = load.value == BoardLoad.SLOW
             load.value = BoardLoad.DONE
@@ -297,6 +322,7 @@ class OrderViewModel(
         if (connected.value == isConnected) return
         connected.value = isConnected
         if (isConnected) {
+            nextStoreSync = 0
             emit(OrderEvent.Reconnected)
         } else {
             // 되돌리기 시간 안의 "조리 완료"는 아직 보내지 않았으므로 취소한다.
@@ -408,10 +434,12 @@ class OrderViewModel(
             is StoreStatus.Paused -> OrderEvent.StoreResumed(automatic = false)
         }
         if (blockedOffline()) return
-        // 마감에서 시작할 때만 비운다. 같은 날 다시 열면 그날 내역은 남아 환불할 수 있다.
-        if (event == OrderEvent.StoreStarted) historyFrom.value = businessDayStartOf(clock(), zone)
-        store.value = StoreState(StoreStatus.Open)
-        emit(event)
+        changeStore(RemoteStoreStatus.OPEN, retry = ::onOpenStore) {
+            // 마감에서 시작할 때만 비운다. 같은 날 다시 열면 그날 내역은 남아 환불할 수 있다.
+            if (event == OrderEvent.StoreStarted) historyFrom.value = businessDayStartOf(clock(), zone)
+            store.value = StoreState(StoreStatus.Open)
+            emit(event)
+        }
     }
 
     fun onPauseClick() {
@@ -421,9 +449,16 @@ class OrderViewModel(
 
     fun onPauseConfirm(minutes: Int?, reason: PauseReason) {
         if (store.value.dialog != StoreDialog.PauseSetup) return
-        if (blockedOffline()) return onStoreDialogDismiss()
-        val until = minutes?.let { clock() + it * 60_000L }
-        store.value = StoreState(StoreStatus.Paused(until, reason))
+        onStoreDialogDismiss()
+        if (blockedOffline()) return
+        pause(minutes, reason)
+    }
+
+    private fun pause(minutes: Int?, reason: PauseReason) {
+        changeStore(RemoteStoreStatus.PAUSED, retry = { pause(minutes, reason) }) {
+            val until = minutes?.let { clock() + it * 60_000L }
+            store.value = StoreState(StoreStatus.Paused(until, reason))
+        }
     }
 
     fun onCloseClick() {
@@ -434,12 +469,24 @@ class OrderViewModel(
     /** [마감하기]. 접수 대기가 남아 있으면 한 번 더 묻는다. */
     fun onCloseConfirm() {
         if (store.value.dialog != StoreDialog.CloseConfirm) return
-        if (blockedOffline()) return onStoreDialogDismiss()
+        onStoreDialogDismiss()
+        if (blockedOffline()) return
+        closeUnlessPending()
+    }
+
+    private fun closeUnlessPending() {
         val waiting = repository.orders.value.count { it.status == OrderStatus.REQUESTED }
-        store.value = if (waiting > 0) {
-            store.value.copy(dialog = StoreDialog.CloseWithPending(waiting))
+        if (waiting > 0) {
+            store.value = store.value.copy(dialog = StoreDialog.CloseWithPending(waiting))
         } else {
-            StoreState(StoreStatus.Closed)
+            close()
+        }
+    }
+
+    private fun close() {
+        // 다시 시도할 때는 그 사이 접수 대기가 생겼을 수 있으므로 다시 확인한다.
+        changeStore(RemoteStoreStatus.CLOSED, retry = ::closeUnlessPending) {
+            store.value = StoreState(StoreStatus.Closed)
         }
     }
 
@@ -461,7 +508,7 @@ class OrderViewModel(
                 )
                 allCanceled = allCanceled && canceled
             }
-            if (allCanceled) store.value = StoreState(StoreStatus.Closed)
+            if (allCanceled) close()
         }
     }
 
@@ -472,9 +519,75 @@ class OrderViewModel(
     private fun reopenWhenPauseEnds() {
         val status = store.value.status as? StoreStatus.Paused ?: return
         val until = status.until ?: return
-        if (clock() < until) return
-        store.value = store.value.copy(status = StoreStatus.Open)
-        emit(OrderEvent.StoreResumed(automatic = true))
+        if (clock() < until || changingStore || clock() < nextAutoReopen) return
+        nextAutoReopen = clock() + AUTO_REOPEN_RETRY_MILLIS
+        // 실패하면 계속 다시 보내되, 알림은 한 번만 띄운다.
+        changeStore(RemoteStoreStatus.OPEN, retry = ::onOpenStore, announceFailure = !autoReopenFailed) {
+            store.value = store.value.copy(status = StoreStatus.Open)
+            emit(OrderEvent.StoreResumed(automatic = true))
+        }
+    }
+
+    /**
+     * 서버를 쓰면 받아들여진 뒤에만 [apply]한다. 답을 기다리는 동안의 다른 변경은 무시한다.
+     */
+    private fun changeStore(
+        to: RemoteStoreStatus,
+        retry: () -> Unit,
+        announceFailure: Boolean = true,
+        apply: () -> Unit,
+    ) {
+        val gateway = storeGateway ?: return apply()
+        if (changingStore) return
+        changingStore = true
+        storeChanges += 1
+        viewModelScope.launch {
+            val result = gateway.changeStatus(to)
+            changingStore = false
+            if (result.isSuccess) {
+                // 앞서 실패한 변경의 "다시 시도"가 지금 상태를 덮지 않게 한다.
+                failedRequests.remove(STORE_RETRY_KEY)
+                autoReopenFailed = false
+                apply()
+            } else {
+                autoReopenFailed = true
+                if (announceFailure) {
+                    // 알림 없는 실패는 화면에 떠 있는 "다시 시도"의 할 일을 바꾸지 않는다.
+                    failedRequests[STORE_RETRY_KEY] = retry
+                    val message = (result.exceptionOrNull() as? ApiException.Rejected)?.serverMessage
+                    emit(OrderEvent.StoreChangeFailed(message?.takeIf { it.isNotBlank() }))
+                }
+            }
+        }
+    }
+
+    /** @return 서버의 상태를 알게 됐거나 서버를 쓰지 않으면 true */
+    private suspend fun fetchStoreStatus(): Boolean {
+        val gateway = storeGateway ?: return true
+        val changesBefore = storeChanges
+        val remote = gateway.fetchStatus().getOrNull() ?: return false
+        nextStoreSync = clock() + STORE_SYNC_MILLIS
+        if (changesBefore != storeChanges || changingStore) return true
+        val current = store.value.status
+        val status = when (remote) {
+            RemoteStoreStatus.OPEN -> StoreStatus.Open
+            RemoteStoreStatus.CLOSED -> StoreStatus.Closed
+            // 여기서 중지한 것이면 시각과 사유를 그대로 둔다.
+            RemoteStoreStatus.PAUSED -> current as? StoreStatus.Paused ?: StoreStatus.Paused(null, null)
+        }
+        if (status != current) store.value = StoreState(status)
+        return true
+    }
+
+    /** 다른 곳에서 바꾼 상태를 따라간다. 실패하면 조용히 다음 차례에 다시 묻는다. */
+    private fun syncStoreIfDue() {
+        if (storeGateway == null || syncingStore || clock() < nextStoreSync) return
+        syncingStore = true
+        nextStoreSync = clock() + STORE_SYNC_MILLIS
+        viewModelScope.launch {
+            fetchStoreStatus()
+            syncingStore = false
+        }
     }
 
     // ---- 접수 대기 -----------------------------------------------------------------------
@@ -534,6 +647,7 @@ class OrderViewModel(
             }
 
         if (!connected.value) return
+        syncStoreIfDue()
 
         repository.orders.value
             .filter { it.status == OrderStatus.REQUESTED && isExpired(it) && it.orderNo !in failedAutoCancels }
@@ -762,6 +876,10 @@ class OrderViewModel(
     companion object {
         const val UNDO_SECONDS = 10
         const val CANCELED_CARD_MILLIS = 5_000L
+        const val STORE_RETRY_KEY = "store-status"
+        const val STORE_SYNC_MILLIS = 30_000L
+        const val STORE_LOAD_RETRY_MILLIS = 3_000L
+        const val AUTO_REOPEN_RETRY_MILLIS = 10_000L
         private const val SKELETON_AFTER_MILLIS = 1_000L
         private const val SLOW_AFTER_MILLIS = 10_000L
         private const val TEST_ORDER_TRIES = 3
@@ -777,6 +895,7 @@ class OrderViewModel(
                     // 실제 연동 시 여기서 BE 호출 구현으로 교체한다. (README 참고)
                     paymentGateway = FakePaymentGateway(),
                     menuRepository = InMemoryMenuRepository(MockMenus.initial, MockOptions.initial),
+                    storeGateway = (this[APPLICATION_KEY] as OrmoApplication).storeGateway,
                 )
             }
         }

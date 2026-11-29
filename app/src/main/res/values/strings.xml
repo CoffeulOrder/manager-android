@@ -413,6 +413,7 @@
     <string name="snackbar_auto_canceled">%1$d번 주문이 자동으로 취소됐어요</string>
     <string name="snackbar_refunded">%1$d번 주문 %2$s을 환불했어요</string>
     <string name="snackbar_payment_failed">%1$d번 주문을 처리하지 못했어요</string>
+    <string name="snackbar_store_failed">영업 상태를 바꾸지 못했어요</string>
 
     <!-- 하단 사업자 정보 (통신판매중개자 고지) -->
     <string name="biz_company_name">상호명</string>

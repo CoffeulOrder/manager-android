@@ -6,7 +6,7 @@
 > **⚠️ 주문·메뉴·매출은 아직 서버에 연결되어 있지 않습니다. 이 상태로는 매장에서 사용할 수 없습니다.**
 > - 고객의 주문이 들어오지 않습니다. 화면의 주문·메뉴·지난 매출은 앱에 넣어 둔 예시 값입니다.
 > - **환불·거절·자동 취소를 해도 돈이 돌아가지 않습니다.** 결제 취소를 아무 데도 요청하지 않고 성공으로 처리합니다.
-> - 로그인은 기본값으로 아무 아이디·비밀번호나 통과합니다. 서버 로그인은 켜야 동작합니다([로그인 연동](#로그인-연동)).
+> - 로그인은 기본값으로 아무 아이디·비밀번호나 통과합니다. 서버 로그인·영업 상태는 켜야 동작합니다([로그인 연동](#로그인-연동)).
 > - 주문·메뉴 같은 데이터는 앱 메모리에만 있어 앱을 다시 켜면 처음 값으로 돌아갑니다.
 >
 > 붙여야 할 곳은 [서버 연동](#서버-연동), 배포 전에 정리할 것은 [출시 전 확인할 것](#출시-전-확인할-것)을 보세요.
@@ -135,8 +135,8 @@
 
 ### 통신 기반
 - `network/ApiClient.kt`: 요청을 보내고 공통 응답을 풉니다. 실패는 `ApiException`(서버 거절 / 응답 없음 / 읽을 수 없는 응답)입니다.
-- `network/ServerConfig.kt`: 서버 주소(HTTPS)와 서버 로그인 스위치. 키와 비밀값은 앱에 두지 않습니다.
-- **서버를 부르는 것은 로그인·토큰 갱신·로그아웃뿐이고, 그것도 스위치를 켰을 때만입니다.**
+- `network/ServerConfig.kt`: 서버 주소(HTTPS)와 서버 사용 스위치(`USE_SERVER`). 키와 비밀값은 앱에 두지 않습니다.
+- **서버를 부르는 것은 로그인·토큰 갱신·로그아웃·영업 상태뿐이고, 그것도 스위치를 켰을 때만입니다.**
 
 ### 결제 취소
 - 인터페이스: `payment/PaymentGateway.kt` — `suspend fun cancel(orderId, reason, amount): Result<Unit>`
@@ -147,7 +147,7 @@
 - 거절·환불은 "결제 취소 성공 → 상태 변경" 순서입니다.
 
 ### 로그인 연동
-**켜는 법:** 백엔드에서 직원 테스트 계정을 받은 뒤 `network/ServerConfig.kt`의 `USE_SERVER_LOGIN`을 `true`로 바꿔 실행합니다.
+**켜는 법:** 백엔드에서 직원 테스트 계정을 받은 뒤 `network/ServerConfig.kt`의 `USE_SERVER`를 `true`로 바꿔 실행합니다.
 
 - 인터페이스: `auth/AuthGateway.kt` — `login`, `changePassword`(첫 로그인), `changePasswordWithCurrent`(설정), `logout`.
   `login`은 `Success(firstLogin)` / `Rejected` / `Locked(retryAfterSeconds)`를 돌려주고, 통신 오류는 `Result.failure`입니다.
@@ -158,8 +158,7 @@
 - 저장된 로그인이 있으면 바로 들어가고, 그때 토큰을 한 번 갱신합니다. 서버가 갱신을 거절하면 `다시 로그인해 주세요`
   창을 띄우고, 인터넷이 끊겼거나 서버가 응답하지 않으면 로그인을 유지합니다.
 - 로그인 응답의 첫 매장 이름을 상단에 표시합니다(매장마다 계정 하나). 틀린 횟수와 잠금 시간은 서버가 셉니다.
-- 요청이 401로 거절되면 토큰을 갱신해 다시 보내는 처리(`SessionManager.authenticator()`)는 만들어 두었고,
-  다음 API(영업 상태)부터 연결합니다.
+- 로그인한 뒤의 요청이 401로 거절되면 토큰을 갱신해 한 번 더 보냅니다(`SessionManager.authenticator()`).
 - **서버에 없는 것:** 첫 로그인 구분과 비밀번호 변경. 서버 로그인에서는 첫 로그인 화면이 나오지 않고,
   설정의 `비밀번호 바꾸기`는 "바꾸지 못했어요"로 끝납니다.
 
@@ -167,12 +166,21 @@
 `service/ServiceStatus.kt`의 `ServiceStatusSource`를 구현해 `OrmoApplication.kt`의 `InMemoryServiceStatusSource()`와 바꿉니다.
 로그인 만료는 서버 로그인을 켜면 이미 전달됩니다.
 
+### 영업 상태 연동
+- 구현: `data/ServerStoreGateway.kt`. `USE_SERVER`가 `true`면 **실제 서버의 매장 상태가 바뀝니다.**
+- 로그인해 들어오면 상태를 받은 뒤에 주문 보드를 엽니다(못 받으면 3초마다 다시 묻고, 10초가 넘으면 인터넷 끊김 안내).
+  그 뒤에는 30초마다, 그리고 다시 연결되거나 점검이 끝나면 묻습니다.
+- 바꾸기는 서버가 받아들인 뒤에 반영합니다. 실패하면 서버 문구와 `다시 시도`를 띄웁니다.
+- 마감은 `force=true`로 보냅니다. **주문이 아직 서버에 연결되지 않아, 서버에 남아 있는 접수 대기 주문은 취소되지 않고
+  그대로 남습니다**(주문 연동·거절 연동 뒤에 해결).
+- **잠시 중지의 시간·사유는 서버에 없습니다**(B14). 앱이 켜져 있는 동안만 기억하고 시간이 되면 앱이 다시 엽니다.
+  앱을 다시 켜면 "중지 중"만 알 수 있어 직접 다시 열어야 합니다.
+
 ### 그 밖에 서버로 옮겨야 하는 것
 | 대상 | 지금 위치 |
 |---|---|
 | 주문(처음 불러오기 `load()`, 실시간 수신), 자동 취소 시간 | `data/OrderRepository.kt`, `data/MockOrders.kt` |
 | 메뉴·옵션·품절 | `data/MenuRepository.kt` |
-| 영업 상태 | `ui/OrderViewModel.kt` |
 | 영업시간 | `ui/SettingsViewModel.kt` |
 | 메뉴 사진 | `data/MenuPhotoStore.kt` (지금은 앱 캐시에 저장. 서버가 주소를 돌려주면 `PhotoImage`가 네트워크 이미지를 읽도록 바꿔야 함) |
 | 매출 | `data/SalesSource.kt`의 `SalesSource` 구현 → `MainActivity.kt`의 `InMemorySalesSource()`와 교체 |
@@ -196,7 +204,7 @@
 
 ## 출시 전 확인할 것
 - [ ] 서버 연동(위 항목). 특히 결제 취소
-- [ ] `ServerConfig.USE_SERVER_LOGIN`을 `true`로
+- [ ] `ServerConfig.USE_SERVER`를 `true`로
 - [ ] 임시 코드 제거: `auth/FakeAuthGateway.kt`, `payment/FakePaymentGateway.kt`, `data/MockOrders.kt`, `data/MockSales.kt`,
       메뉴 초기값, `OrderViewModel`의 `addTestOrder()`·`cancelByCustomerForTest()`, `InMemoryServiceStatusSource`와 테스트 버튼 3개(지금도 release 빌드에는 안 보임)
 - [ ] 사업자 정보 자리표시자 채우기
