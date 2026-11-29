@@ -26,6 +26,8 @@ data class LoginUiState(
     /** 틀릴 때마다 늘어난다. 화면은 비밀번호 칸을 비우고 커서를 옮긴다. */
     val rejections: Int = 0,
     val passwordChangeFailed: Boolean = false,
+    /** 로그인한 매장 이름. null이면 화면의 기본 이름을 쓴다. */
+    val storeName: String? = null,
 )
 
 enum class PasswordChangeError { WRONG_CURRENT, UNAVAILABLE }
@@ -51,12 +53,19 @@ class LoginViewModel(
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
-    private val state = MutableStateFlow(LoginUiState())
+    // 저장해 둔 로그인이 있으면 로그인 화면을 건너뛴다(30일 유지).
+    private val state = MutableStateFlow(
+        gateway.storeName?.let { LoginUiState(step = AuthStep.SIGNED_IN, storeName = it) } ?: LoginUiState(),
+    )
     val uiState: StateFlow<LoginUiState> = state.asStateFlow()
 
     private val password = MutableStateFlow(PasswordChangeUiState())
     val passwordChange: StateFlow<PasswordChangeUiState> = password.asStateFlow()
     private var passwordJob: Job? = null
+
+    init {
+        if (state.value.step == AuthStep.SIGNED_IN) viewModelScope.launch { gateway.verifySession() }
+    }
 
     fun login(id: String, password: String) {
         onTick()
@@ -70,6 +79,7 @@ class LoginViewModel(
             state.value = when (result) {
                 is LoginResult.Success -> LoginUiState(
                     step = if (result.firstLogin) AuthStep.CHANGE_PASSWORD else AuthStep.SIGNED_IN,
+                    storeName = gateway.storeName,
                 )
                 LoginResult.Rejected -> before.copy(
                     error = LoginError.REJECTED,
@@ -106,7 +116,7 @@ class LoginViewModel(
         viewModelScope.launch {
             val changed = gateway.changePassword(newPassword).isSuccess
             state.value = if (changed) {
-                LoginUiState(step = AuthStep.SIGNED_IN)
+                LoginUiState(step = AuthStep.SIGNED_IN, storeName = gateway.storeName)
             } else {
                 state.value.copy(inProgress = false, passwordChangeFailed = true)
             }
