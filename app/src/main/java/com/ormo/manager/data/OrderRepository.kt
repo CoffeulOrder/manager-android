@@ -10,10 +10,23 @@ import kotlinx.coroutines.flow.asStateFlow
 
 enum class TransitionResult { APPLIED, NOT_FOUND, NOT_ALLOWED, REASON_REQUIRED }
 
+/** 서버에 보내는 주문 처리 */
+enum class OrderAction { ACCEPT, READY, COMPLETE }
+
+sealed interface ActionResult {
+    data object Done : ActionResult
+
+    /** 그 사이 고객이 취소했다. [OrderRepository.orders]에도 반영돼 있다. */
+    data object CanceledByCustomer : ActionResult
+
+    /** @param serverMessage 서버가 알려준 이유를 그대로 보여줄 때만 */
+    data class Failed(val serverMessage: String? = null) : ActionResult
+}
+
 interface OrderRepository {
     val orders: StateFlow<List<Order>>
 
-    /** 서버의 주문이면 true. 주기적으로 [refresh]하고, 주문 처리는 아직 연결 전이라 막는다. */
+    /** 서버의 주문이면 true. 주기적으로 [refresh]하고, 처리는 [send]로 보낸다. */
     val isRemote: Boolean get() = false
 
     /**
@@ -23,6 +36,9 @@ interface OrderRepository {
 
     /** 주문을 다시 받아 온다. 받지 못했으면 false(주문은 그대로 둔다). */
     suspend fun refresh(): Boolean = true
+
+    /** 서버에 처리를 보낸다([isRemote]일 때만). 성공하면 [orders]에 반영한 뒤 돌려준다. */
+    suspend fun send(orderNo: String, action: OrderAction): ActionResult = ActionResult.Failed()
 
     fun get(orderNo: String): Order?
 

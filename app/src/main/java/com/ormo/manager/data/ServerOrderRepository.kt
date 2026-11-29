@@ -5,6 +5,8 @@ import com.ormo.manager.domain.OrderLine
 import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.network.ApiClient
+import com.ormo.manager.network.ApiCode
+import com.ormo.manager.network.ApiException
 import com.ormo.manager.network.HttpMethod
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,14 +38,22 @@ private data class HistoryItem(
     val completedAt: OffsetDateTime?,
 )
 
+/** MS-22 · 24 · 25 · 26 응답. 요청마다 해당하는 시각 하나가 온다. */
+private data class ActionResponse(
+    val acceptedAt: OffsetDateTime?,
+    val readyAt: OffsetDateTime?,
+    val completedAt: OffsetDateTime?,
+)
+
 /** 서버의 영업일 기준 */
 private val BUSINESS_ZONE = ZoneOffset.ofHours(9)
 
 /**
- * 서버의 주문(MS-20 · MS-21)을 [refresh]할 때마다 받아 온다. 주문 처리는 아직 보내지 않는다.
+ * 서버의 주문(MS-20 · MS-21)을 [refresh]할 때마다 받아 오고, 수락 · 조리 완료 · 픽업 완료(MS-22 ~ MS-26)를 보낸다.
+ * 거절 · 미수령 · 환불은 아직 보내지 않는다.
  *
- * 서버가 아직 주지 않는 값은 비워 둔다: 고객 이름(B1), 수령 방법(B2), 수락 · 조리 완료 시각과 진행 중 금액(B6),
- * 줄 단가(B8). 시각은 서버 시각과의 차이를 더해 태블릿 시계 기준으로 바꾼다(F8).
+ * 서버가 아직 주지 않는 값은 비워 둔다: 고객 이름(B1), 수령 방법(B2), 진행 중 금액(B6), 줄 단가(B8).
+ * 수락 · 조리 완료 시각은 목록에 없어(B6) 이 앱에서 처리한 주문만 응답의 값으로 채운다. 시각은 서버 시각과의 차이를 더해 태블릿 시계 기준으로 바꾼다(F8).
  *
  * 메인 스레드에서만 부른다.
  *
@@ -57,6 +67,12 @@ class ServerOrderRepository(
 
     private val state = MutableStateFlow<List<Order>>(emptyList())
     private var loadedStore: Long? = null
+
+    /** 태블릿 시계 - 서버 시계 */
+    private var offset = 0L
+
+    /** 처리에 성공한 횟수. 그 전에 물어본 목록은 늦게 와도 버린다. */
+    private var applied = 0
 
     override val isRemote = true
 
@@ -76,6 +92,7 @@ class ServerOrderRepository(
     override suspend fun refresh(): Boolean {
         val id = storeId() ?: return false
         if (id != loadedStore) return false
+        val appliedBefore = applied
         val board = api.send<BoardResponse>(
             method = HttpMethod.GET,
             path = "/api/v1/staff/stores/$id/orders/active",
@@ -83,8 +100,7 @@ class ServerOrderRepository(
         ).getOrNull()?.data ?: return false
         val serverNow = board.serverTime?.toInstant()?.toEpochMilli() ?: return false
         val items = board.orders ?: return false
-        /** 태블릿 시계 - 서버 시계 */
-        val offset = clock() - serverNow
+        offset = clock() - serverNow
 
         val previous = state.value.associateBy { it.orderNo }
         val active = items.mapNotNull { it?.toOrder(previous[it.orderId.toString()], offset) }
@@ -93,6 +109,8 @@ class ServerOrderRepository(
         val settled = settle(id, gone, offset)
         // 묻는 동안 다른 매장으로 다시 로그인했으면 버린다.
         if (id != loadedStore) return false
+        // 묻는 동안 처리한 것이 있으면 처리 전 목록일 수 있다. 다음 차례에 다시 받는다.
+        if (appliedBefore != applied) return true
 
         val closed = state.value.filter { !it.status.isOnBoard && it.orderNo !in activeNos }
         state.value = closed + settled + active
@@ -122,6 +140,8 @@ class ServerOrderRepository(
             },
             totalPrice = 0,
             status = appStatus,
+            acceptedAt = known?.acceptedAt,
+            readyAt = known?.readyAt,
             createdAt = createdAt,
             updatedAt = known?.takeIf { it.status == appStatus }?.updatedAt ?: clock(),
         )
@@ -164,10 +184,99 @@ class ServerOrderRepository(
         )
     }
 
+    // ---- 처리 ----------------------------------------------------------------------------
+
+    override suspend fun send(orderNo: String, action: OrderAction): ActionResult {
+        val id = orderNo.toLongOrNull() ?: return ActionResult.Failed()
+        val store = loadedStore
+        val result = when (action) {
+            OrderAction.ACCEPT -> accept(id)
+            OrderAction.READY -> ready(id)
+            OrderAction.COMPLETE -> post(id, "complete")
+        }
+        val error = result.exceptionOrNull()
+        // 묻는 동안 다른 매장으로 다시 로그인했으면 반영하지 않는다.
+        if (store != loadedStore) return ActionResult.Failed()
+        if (error == null) {
+            applyDone(orderNo, action, result.getOrNull())
+            return ActionResult.Done
+        }
+        val rejected = error as? ApiException.Rejected
+        if (rejected?.currentStatus() == "CANCELED") {
+            applyCanceled(orderNo)
+            return ActionResult.CanceledByCustomer
+        }
+        // 요청 과다 · 동시 수정은 서버 문구가 할 일을 알려준다(F10).
+        val told = rejected?.takeIf { it.code == ApiCode.TOO_MANY_REQUESTS || it.code == ApiCode.CONFLICT }
+        return ActionResult.Failed(told?.serverMessage?.takeIf { it.isNotBlank() })
+    }
+
+    /** 화면의 [수락]은 수락과 제조 시작이다(F1). */
+    private suspend fun accept(id: Long): Result<ActionResponse?> {
+        val accepted = post(id, "accept")
+        val error = accepted.exceptionOrNull()
+        // 다른 곳에서 이미 제조를 시작했으면 된 것이다.
+        if ((error as? ApiException.Rejected)?.currentStatus() == "MAKING") return Result.success(null)
+        if (error != null) return accepted
+        // 수락은 됐으므로 제조 시작이 실패해도 성공이다. 조리 완료 때 다시 시작한다.
+        post(id, "start")
+        return accepted
+    }
+
+    private suspend fun ready(id: Long): Result<ActionResponse?> {
+        val first = post(id, "ready")
+        // 제조 시작 없이 수락만 된 주문
+        if ((first.exceptionOrNull() as? ApiException.Rejected)?.currentStatus() != "ACCEPTED") return first
+        val started = post(id, "start")
+        return if (started.isSuccess) post(id, "ready") else started
+    }
+
+    private suspend fun post(id: Long, action: String): Result<ActionResponse?> =
+        api.send<ActionResponse>(
+            method = HttpMethod.POST,
+            path = "/api/v1/staff/orders/$id/$action",
+            type = ActionResponse::class.java,
+        ).map { it.data }
+
+    private fun ApiException.Rejected.currentStatus(): String? =
+        if (code != ApiCode.INVALID_TRANSITION) {
+            null
+        } else {
+            data?.get("currentStatus")?.takeIf { it.isJsonPrimitive }?.asString
+        }
+
+    private fun applyDone(orderNo: String, action: OrderAction, response: ActionResponse?) {
+        fun local(time: OffsetDateTime?) = time?.let { it.toInstant().toEpochMilli() + offset } ?: clock()
+        change(orderNo) { order ->
+            when (action) {
+                OrderAction.ACCEPT -> order.copy(
+                    status = OrderStatus.ACCEPTED,
+                    acceptedAt = local(response?.acceptedAt),
+                )
+                OrderAction.READY -> order.copy(status = OrderStatus.READY, readyAt = local(response?.readyAt))
+                OrderAction.COMPLETE -> {
+                    val at = local(response?.completedAt)
+                    order.copy(status = OrderStatus.COMPLETED, closedAt = at, closedAs = OrderStatus.COMPLETED)
+                }
+            }
+        }
+    }
+
+    private fun applyCanceled(orderNo: String) = change(orderNo) {
+        it.copy(status = OrderStatus.CUSTOMER_CANCELED, closedAt = clock(), closedAs = OrderStatus.CUSTOMER_CANCELED)
+    }
+
+    private fun change(orderNo: String, change: (Order) -> Order) {
+        applied += 1
+        state.value = state.value.map {
+            if (it.orderNo == orderNo) change(it).copy(updatedAt = clock()) else it
+        }
+    }
+
     /** 서버의 주문은 앱이 만들지 않는다. */
     override fun add(order: Order) = Unit
 
-    /** 주문 처리 API는 아직 연결 전이다. 앱에서만 바꾸지 않는다. */
+    /** 앱 안에서만 바꾸지 않는다. 처리는 [send]로 보낸다. */
     override fun transition(
         orderNo: String,
         to: OrderStatus,

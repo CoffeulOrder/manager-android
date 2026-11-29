@@ -1,7 +1,9 @@
 package com.ormo.manager.ui
 
+import com.ormo.manager.data.ActionResult
 import com.ormo.manager.data.InMemoryMenuRepository
 import com.ormo.manager.data.InMemoryOrderRepository
+import com.ormo.manager.data.OrderAction
 import com.ormo.manager.data.OrderRepository
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
@@ -319,8 +321,32 @@ class OrderViewModelTest {
         var reachable = true
         var refreshes = 0
 
+        val sent = mutableListOf<String>()
+
+        /** 다음 처리의 답. 비어 있으면 성공 */
+        val answers = ArrayDeque<ActionResult>()
+
+        /** 있으면 답을 미룬다. */
+        var gate: CompletableDeferred<Unit>? = null
+
         override val isRemote = true
         override val orders: StateFlow<List<Order>> = state
+
+        override suspend fun send(orderNo: String, action: OrderAction): ActionResult {
+            sent += "$orderNo $action"
+            gate?.await()
+            val answer = answers.removeFirstOrNull() ?: ActionResult.Done
+            val to = when {
+                answer == ActionResult.CanceledByCustomer -> OrderStatus.CUSTOMER_CANCELED
+                answer != ActionResult.Done -> return answer
+                action == OrderAction.ACCEPT -> OrderStatus.ACCEPTED
+                action == OrderAction.READY -> OrderStatus.READY
+                else -> OrderStatus.COMPLETED
+            }
+            server = server.map { if (it.orderNo == orderNo) it.copy(status = to) else it }
+            state.value = server
+            return answer
+        }
         override fun get(orderNo: String) = state.value.firstOrNull { it.orderNo == orderNo }
 
         override suspend fun refresh(): Boolean {
@@ -392,16 +418,112 @@ class OrderViewModelTest {
         val events = collectEvents(vm)
         vm.reload()
 
-        vm.onAccept("a")
         vm.onRejectClick("a")
-        vm.onCooked("b")
-        vm.onPickedUp("c")
         vm.onRefundClick("d")
 
-        assertEquals(List(5) { OrderEvent.NotConnectedYet }, events)
+        assertEquals(List(2) { OrderEvent.NotConnectedYet }, events)
         assertNull(vm.uiState.value.dialog)
-        assertNull(vm.uiState.value.undo)
         assertTrue(gateway.calls.isEmpty())
+        assertTrue(orders.sent.isEmpty())
+    }
+
+    @Test
+    fun serverAccept_movesTheCardOnlyAfterTheAnswer_andIsSentOnce() = runTest {
+        val orders = RemoteOrders(listOf(order("a", createdAt = START - AUTO_CANCEL_MILLIS)))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.gate = CompletableDeferred()
+
+        vm.onAccept("a")
+        vm.onAccept("a")
+        assertEquals(1, vm.uiState.value.pending.size)
+        assertEquals(listOf("a ACCEPT"), orders.sent)
+        orders.gate!!.complete(Unit)
+
+        assertEquals(1, vm.uiState.value.preparing.size)
+        assertEquals(listOf<OrderEvent>(OrderEvent.Accepted(PICKUP_NO)), events)
+        assertNull("10분이 지났어도 만료 창을 띄우지 않는다", vm.uiState.value.dialog)
+    }
+
+    @Test
+    fun serverCooked_isSentAfterTheUndoTime_andStaysReadyWhileSending() = runTest {
+        val orders = RemoteOrders(listOf(order("a", status = OrderStatus.ACCEPTED)))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onCooked("a")
+        vm.onUndoCooked()
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+        assertTrue("되돌리면 보내지 않는다", orders.sent.isEmpty())
+
+        orders.gate = CompletableDeferred()
+        vm.onCooked("a")
+        assertTrue(orders.sent.isEmpty())
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+        assertEquals(listOf("a READY"), orders.sent)
+        assertEquals(1, vm.uiState.value.ready.size)
+        orders.gate!!.complete(Unit)
+
+        assertEquals(1, vm.uiState.value.ready.size)
+        assertNull(vm.uiState.value.undo)
+    }
+
+    @Test
+    fun serverPickUpDuringUndo_sendsReadyThenComplete() = runTest {
+        val orders = RemoteOrders(listOf(order("a", status = OrderStatus.ACCEPTED)))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        vm.onCooked("a")
+
+        vm.onPickedUp("a")
+
+        assertEquals(listOf("a READY", "a COMPLETE"), orders.sent)
+        assertEquals(listOf<OrderEvent>(OrderEvent.PickedUp(PICKUP_NO)), events)
+        assertTrue(vm.uiState.value.ready.isEmpty())
+    }
+
+    @Test
+    fun serverFailure_putsTheCardBack_andRetrySendsWhatIsLeft() = runTest {
+        val orders = RemoteOrders(listOf(order("a", status = OrderStatus.ACCEPTED)))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.answers += ActionResult.Done
+        orders.answers += ActionResult.Failed("잠시 후 다시")
+        vm.onCooked("a")
+        vm.onPickedUp("a")
+        assertEquals(listOf<OrderEvent>(OrderEvent.OrderActionFailed("a", PICKUP_NO, "잠시 후 다시")), events)
+        assertEquals("조리 완료는 됐다", 1, vm.uiState.value.ready.size)
+
+        vm.retry("a")
+
+        assertEquals(listOf("a READY", "a COMPLETE", "a COMPLETE"), orders.sent)
+        assertEquals(OrderEvent.PickedUp(PICKUP_NO), events.last())
+
+        orders.server = listOf(order("b", status = OrderStatus.ACCEPTED))
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+        orders.answers += ActionResult.Failed()
+        vm.onCooked("b")
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+        assertEquals("실패하면 제조중으로 돌아온다", 1, vm.uiState.value.preparing.size)
+    }
+
+    @Test
+    fun serverAccept_ofACanceledOrder_showsTheDialogOnly() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.answers += ActionResult.CanceledByCustomer
+
+        vm.onAccept("a")
+
+        assertTrue(vm.uiState.value.dialog is OrderDialog.CustomerCanceled)
+        assertTrue("창이 있으므로 알림은 띄우지 않는다", events.isEmpty())
+        assertTrue(vm.uiState.value.pending.isEmpty())
     }
 
     @Test

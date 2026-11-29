@@ -2,6 +2,8 @@ package com.ormo.manager.data
 
 import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.network.ApiClient
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -13,6 +15,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import java.time.OffsetDateTime
+import java.util.concurrent.TimeUnit
 
 /** 응답 모양은 백엔드 코드를 따른 시험용 값이다. */
 class ServerOrderRepositoryTest {
@@ -166,6 +169,139 @@ class ServerOrderRepositoryTest {
         storeId = 4L
         repository.load()
         assertTrue(repository.orders.value.isEmpty())
+    }
+
+    // ---- 처리 ----
+
+    private fun done(data: String = "{}") = respond(data)
+
+    private fun invalid(current: String) =
+        server.enqueue(
+            MockResponse().setResponseCode(409)
+                .setBody("""{"code":"OD006","message":"m","data":{"currentStatus":"$current"}}"""),
+        )
+
+    private fun send(no: String, action: OrderAction) = runBlocking { repository.send(no, action) }
+
+    /** 목록을 받은 뒤의 요청 경로만 돌려준다. */
+    private fun sentPaths(): List<String> {
+        server.takeRequest()
+        return List(server.requestCount - 1) { server.takeRequest().path!!.removePrefix("/api/v1/staff/orders/") }
+    }
+
+    @Test
+    fun accept_alsoStartsMaking_andKeepsTheTimes() {
+        board(item(1, "REQUESTED"))
+        refresh()
+        done("""{"orderId":1,"status":"ACCEPTED","acceptedAt":"2026-11-29T11:59:00+09:00"}""")
+        done("""{"orderId":1,"status":"MAKING","makingAt":"2026-11-29T11:59:01+09:00"}""")
+
+        assertEquals(ActionResult.Done, send("1", OrderAction.ACCEPT))
+
+        assertEquals(listOf("1/accept", "1/start"), sentPaths())
+        assertEquals(OrderStatus.ACCEPTED, statusOf("1"))
+        assertEquals(millis("2026-11-29T12:01:00+09:00"), repository.get("1")!!.acceptedAt)
+
+        board(item(1, "MAKING"))
+        refresh()
+        assertEquals("목록에 없는 시각은 지킨다", millis("2026-11-29T12:01:00+09:00"), repository.get("1")!!.acceptedAt)
+    }
+
+    @Test
+    fun accept_succeedsEvenIfStartFails_andWhenAlreadyMaking() {
+        board(item(1, "REQUESTED"), item(2, "REQUESTED"))
+        refresh()
+        done()
+        respond("null", status = 500, code = "C006")
+        assertEquals(ActionResult.Done, send("1", OrderAction.ACCEPT))
+        invalid("MAKING")
+        assertEquals(ActionResult.Done, send("2", OrderAction.ACCEPT))
+
+        assertEquals(OrderStatus.ACCEPTED, statusOf("1"))
+        assertEquals(OrderStatus.ACCEPTED, statusOf("2"))
+    }
+
+    @Test
+    fun ready_startsFirstWhenTheOrderWasOnlyAccepted() {
+        board(item(1, "ACCEPTED"))
+        refresh()
+        invalid("ACCEPTED")
+        done()
+        done("""{"readyAt":"2026-11-29T12:00:00+09:00"}""")
+
+        assertEquals(ActionResult.Done, send("1", OrderAction.READY))
+
+        assertEquals(listOf("1/ready", "1/start", "1/ready"), sentPaths())
+        assertEquals(OrderStatus.READY, statusOf("1"))
+        assertEquals(now, repository.get("1")!!.readyAt)
+    }
+
+    @Test
+    fun complete_closesTheOrder() {
+        board(item(1, "READY"))
+        refresh()
+        done("""{"completedAt":"2026-11-29T12:00:00+09:00"}""")
+
+        assertEquals(ActionResult.Done, send("1", OrderAction.COMPLETE))
+
+        assertEquals(OrderStatus.COMPLETED, statusOf("1"))
+        assertEquals(OrderStatus.COMPLETED, repository.get("1")!!.closedAs)
+        assertEquals(now, repository.get("1")!!.closedAt)
+    }
+
+    @Test
+    fun customerCancel_isReportedAndApplied() {
+        board(item(1, "REQUESTED"))
+        refresh()
+        invalid("CANCELED")
+
+        assertEquals(ActionResult.CanceledByCustomer, send("1", OrderAction.ACCEPT))
+
+        assertEquals(OrderStatus.CUSTOMER_CANCELED, statusOf("1"))
+        assertEquals(listOf("1/accept"), sentPaths())
+    }
+
+    @Test
+    fun failures_keepTheStatus_andOnlyBusyOrConflictShowTheServerText() {
+        board(item(1, "REQUESTED"))
+        refresh()
+
+        respond("null", status = 500, code = "C006")
+        assertEquals(ActionResult.Failed(null), send("1", OrderAction.ACCEPT))
+        invalid("REJECTED")
+        assertEquals(ActionResult.Failed(null), send("1", OrderAction.ACCEPT))
+        for (code in listOf("C005" to 429, "C007" to 409)) {
+            server.enqueue(
+                MockResponse().setResponseCode(code.second)
+                    .setBody("""{"code":"${code.first}","message":"잠시 후 다시"}"""),
+            )
+            assertEquals(ActionResult.Failed("잠시 후 다시"), send("1", OrderAction.ACCEPT))
+        }
+        assertEquals(OrderStatus.REQUESTED, statusOf("1"))
+    }
+
+    @Test
+    fun listAskedBeforeAnAction_isDropped() = runBlocking {
+        board(item(1, "REQUESTED"))
+        repository.refresh()
+        // 처리 전에 물어본 목록이 처리 뒤에 도착한다.
+        server.enqueue(
+            MockResponse()
+                .setBody(
+                    """{"code":"SUCCESS","data":{"serverTime":"2026-11-29T12:00:00+09:00",
+                       "orders":[${item(1, "REQUESTED")}]}}""",
+                )
+                .setBodyDelay(400, TimeUnit.MILLISECONDS),
+        )
+        done()
+        done()
+        val late = async { repository.refresh() }
+        delay(100)
+
+        repository.send("1", OrderAction.ACCEPT)
+
+        assertTrue(late.await())
+        assertEquals(OrderStatus.ACCEPTED, statusOf("1"))
     }
 
     @Test
