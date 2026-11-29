@@ -284,13 +284,15 @@ private fun HistoryTable(orders: List<Order>, selected: Order?, onSelect: (Strin
                             style = OrmoType.BodyMdSemibold,
                             color = OrmoColors.TextPrimary,
                         )
-                        Text(
-                            text = order.customerNickname,
-                            style = OrmoType.BodySmRegular,
-                            color = OrmoColors.TextTertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        if (order.customerNickname.isNotEmpty()) {
+                            Text(
+                                text = order.customerNickname,
+                                style = OrmoType.BodySmRegular,
+                                color = OrmoColors.TextTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     if (!compact) TextCell(formatClock(order.createdAt), OrderedAtColumnWidth)
                     TextCell(menuSummary(order))
@@ -336,7 +338,7 @@ private fun RowScope.CellText(text: String, width: Dp?, style: TextStyle, color:
 /** 한 줄이면 "메뉴 ×수량 · 옵션", 두 줄 이상이면 "첫 메뉴 외 N개" */
 @Composable
 fun menuSummary(order: Order): String {
-    val first = order.lines.first()
+    val first = order.lines.firstOrNull() ?: return ""
     val head = stringResource(R.string.menu_line, first.name, first.qty)
     return when {
         order.lines.size > 1 -> stringResource(R.string.menu_summary_more, head, order.lines.size - 1)
@@ -402,12 +404,12 @@ private fun OrderDetail(order: Order, onClose: () -> Unit, onRefund: (String) ->
         ) {
             Text(order.pickupNo.toString(), style = OrmoType.DisplayMdBold, color = OrmoColors.TextStrong)
             Column(Modifier.weight(1f)) {
-                Text(
-                    pickupMethodText(order.pickupMethod),
-                    style = OrmoType.BodyLgBold,
-                    color = OrmoColors.TextPrimary,
-                )
-                Text(order.customerNickname, style = OrmoType.BodyMdRegular, color = OrmoColors.TextSecondary)
+                order.pickupMethod?.let {
+                    Text(pickupMethodText(it), style = OrmoType.BodyLgBold, color = OrmoColors.TextPrimary)
+                }
+                if (order.customerNickname.isNotEmpty()) {
+                    Text(order.customerNickname, style = OrmoType.BodyMdRegular, color = OrmoColors.TextSecondary)
+                }
             }
             Box(
                 contentAlignment = Alignment.Center,

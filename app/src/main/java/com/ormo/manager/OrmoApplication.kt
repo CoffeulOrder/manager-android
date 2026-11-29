@@ -6,6 +6,8 @@ import com.ormo.manager.auth.FakeAuthGateway
 import com.ormo.manager.auth.KeystoreSessionStore
 import com.ormo.manager.auth.ServerAuthGateway
 import com.ormo.manager.auth.SessionManager
+import com.ormo.manager.data.OrderRepository
+import com.ormo.manager.data.ServerOrderRepository
 import com.ormo.manager.data.ServerStoreGateway
 import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.network.ApiClient
@@ -42,16 +44,27 @@ class OrmoApplication : Application() {
     /** 서버를 쓰지 않으면 null */
     val storeGateway: StoreGateway? by lazy {
         if (ServerConfig.USE_SERVER) {
-            ServerStoreGateway(signedInApi(), storeId = { sessions.session?.storeId })
+            ServerStoreGateway(signedInApi, storeId = { sessions.session?.storeId })
+        } else {
+            null
+        }
+    }
+
+    /** 서버를 쓰지 않으면 null */
+    val orderRepository: OrderRepository? by lazy {
+        if (ServerConfig.USE_SERVER) {
+            ServerOrderRepository(signedInApi, storeId = { sessions.session?.storeId })
         } else {
             null
         }
     }
 
     /** 로그인한 뒤의 API용. 접근 토큰이 끝나면 갱신해 다시 보낸다. */
-    private fun signedInApi() = ApiClient(
-        baseUrl = baseUrl,
-        accessToken = sessions::accessToken,
-        http = defaultHttpClient().newBuilder().authenticator(sessions.authenticator()).build(),
-    )
+    private val signedInApi: ApiClient by lazy {
+        ApiClient(
+            baseUrl = baseUrl,
+            accessToken = sessions::accessToken,
+            http = defaultHttpClient().newBuilder().authenticator(sessions.authenticator()).build(),
+        )
+    }
 }

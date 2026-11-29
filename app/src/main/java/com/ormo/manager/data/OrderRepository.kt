@@ -13,11 +13,16 @@ enum class TransitionResult { APPLIED, NOT_FOUND, NOT_ALLOWED, REASON_REQUIRED }
 interface OrderRepository {
     val orders: StateFlow<List<Order>>
 
+    /** 서버의 주문이면 true. 주기적으로 [refresh]하고, 주문 처리는 아직 연결 전이라 막는다. */
+    val isRemote: Boolean get() = false
+
     /**
-     * 로그인한 뒤 주문을 처음 불러온다. 불러올 때까지 돌아오지 않는다(실패하면 안에서 다시 시도한다).
-     * 앱 메모리 저장소는 불러올 것이 없어 바로 돌아온다.
+     * 로그인해 들어올 때 처음 한 번 부른다. 앱 메모리 저장소는 할 것이 없다.
      */
     suspend fun load() {}
+
+    /** 주문을 다시 받아 온다. 받지 못했으면 false(주문은 그대로 둔다). */
+    suspend fun refresh(): Boolean = true
 
     fun get(orderNo: String): Order?
 

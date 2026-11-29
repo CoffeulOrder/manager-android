@@ -18,6 +18,8 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ormo.manager.data.InMemorySalesSource
+import com.ormo.manager.data.UnavailableSalesSource
+import com.ormo.manager.network.ServerConfig
 import com.ormo.manager.data.LocalMenuPhotoStore
 import com.ormo.manager.domain.ORMO_BUSINESS_INFO
 import com.ormo.manager.network.connectivityFlow
@@ -60,8 +62,10 @@ class MainActivity : ComponentActivity() {
                     val pinViewModel: PinViewModel = viewModel { PinViewModel() }
                     val settingsViewModel: SettingsViewModel = viewModel { SettingsViewModel() }
                     val serviceViewModel: ServiceViewModel = viewModel { ServiceViewModel(app.serviceStatus) }
-                    // 백엔드를 붙일 때 InMemorySalesSource를 실제 구현으로 바꾼다.
-                    val salesViewModel: SalesViewModel = viewModel { SalesViewModel(InMemorySalesSource()) }
+                    // 매출 API가 생기면(B24) 서버 구현으로 바꾼다.
+                    val salesViewModel: SalesViewModel = viewModel {
+                        SalesViewModel(if (ServerConfig.USE_SERVER) UnavailableSalesSource else InMemorySalesSource())
+                    }
                     // 백엔드를 붙일 때 사진 올리기 구현으로 바꾼다.
                     val photoStore = remember { LocalMenuPhotoStore(File(cacheDir, "menu_photos")) }
                     val connectivity = remember { connectivityFlow(applicationContext) }

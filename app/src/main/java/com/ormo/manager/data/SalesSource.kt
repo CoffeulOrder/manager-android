@@ -9,6 +9,12 @@ interface SalesSource {
     suspend fun load(dates: List<LocalDate>, today: LocalDate): Result<List<DaySales>>
 }
 
+/** 서버를 쓰는데 매출 API가 아직 없을 때(B24). 예시 값이나 0원 대신 불러오지 못한 것으로 보인다. */
+object UnavailableSalesSource : SalesSource {
+    override suspend fun load(dates: List<LocalDate>, today: LocalDate): Result<List<DaySales>> =
+        Result.failure(UnsupportedOperationException("매출 API가 아직 없다"))
+}
+
 /**
  * 서버 연동 전: 지난 날짜는 예시 값([MockSales]), 오늘은 빈 값이다(화면이 앱 안의 주문으로 채운다).
  * [failing]은 개발 빌드의 화면 확인용이다.

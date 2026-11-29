@@ -295,6 +295,8 @@ fun ManagerScreen(
                 )
                 is OrderEvent.BlockedOffline -> showOfflineBlocked(event.forOrders)
                 OrderEvent.Reconnected -> showSnack(resources.getString(R.string.snackbar_reconnected))
+                OrderEvent.NotConnectedYet ->
+                    showSnack(resources.getString(R.string.snackbar_not_connected), critical = true)
                 is OrderEvent.StoreChangeFailed -> showSnack(
                     event.serverMessage ?: resources.getString(R.string.snackbar_store_failed),
                     critical = true,

@@ -66,23 +66,28 @@ fun OrderCard(
             )
             Column {
                 // 컵을 고를 때 바로 보이도록 테이크아웃을 진하게 표시한다.
-                Text(
-                    text = pickupMethodText(order.pickupMethod),
-                    style = OrmoType.BodyLgBold,
-                    color = if (order.pickupMethod == PickupMethod.TAKEOUT) {
-                        OrmoColors.TextPrimary
-                    } else {
-                        OrmoColors.TextSecondary
-                    },
-                    maxLines = 1,
-                )
-                Text(
-                    text = order.customerNickname,
-                    style = OrmoType.BodySmRegular,
-                    color = OrmoColors.TextSecondary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                // 서버가 아직 주지 않는 값은 자리를 비운다.
+                order.pickupMethod?.let { method ->
+                    Text(
+                        text = pickupMethodText(method),
+                        style = OrmoType.BodyLgBold,
+                        color = if (method == PickupMethod.TAKEOUT) {
+                            OrmoColors.TextPrimary
+                        } else {
+                            OrmoColors.TextSecondary
+                        },
+                        maxLines = 1,
+                    )
+                }
+                if (order.customerNickname.isNotEmpty()) {
+                    Text(
+                        text = order.customerNickname,
+                        style = OrmoType.BodySmRegular,
+                        color = OrmoColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Text(
                 text = statusText,
