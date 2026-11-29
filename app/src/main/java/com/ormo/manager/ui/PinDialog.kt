@@ -25,6 +25,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
@@ -51,7 +52,7 @@ fun PinDialog(
     val shake = remember { Animatable(0f) }
     LaunchedEffect(errors) {
         if (errors > 0) {
-            for (target in listOf(-10f, 10f, -7f, 7f, -4f, 0f)) shake.animateTo(target, tween(50))
+            for (target in listOf(-10f, 10f, -7f, 7f, -3f, 0f)) shake.animateTo(target, tween(55))
         }
     }
 
@@ -85,7 +86,14 @@ fun PinDialog(
                     else -> null
                 }
                 if (message != null) {
-                    Text(message, style = OrmoType.BodyMdMedium, color = OrmoColors.TextDanger)
+                    val appear = remember { Animatable(0f) }
+                    LaunchedEffect(Unit) { appear.animateTo(1f, tween(200)) }
+                    Text(
+                        message,
+                        style = OrmoType.BodyMdMedium,
+                        color = OrmoColors.TextDanger,
+                        modifier = Modifier.graphicsLayer { alpha = appear.value },
+                    )
                 }
             }
 

@@ -6,6 +6,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -30,12 +31,15 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -61,6 +65,8 @@ private val OrderedAtColumnWidth = 120.dp
 private val StatusColumnWidth = 140.dp
 private val StatusColumnWidthNarrow = 120.dp
 private val ProcessedColumnWidth = 200.dp
+/** 아이콘 · 제목 · 설명이 있는 빈 상태의 높이 */
+private val EMPTY_RESULT_HEIGHT = 208.dp
 
 /**
  * 아래 여백이 20인 화면에서 카드를 알림 위에서 끝내려면 비워야 하는 높이.
@@ -110,7 +116,8 @@ fun HistoryScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(88.dp)
+                    // 상세가 열려 검색 칸(48)이 없으면 칩(40)에 맞춰 낮아진다.
+                    .height(if (selected == null) 88.dp else 80.dp)
                     .padding(horizontal = 20.dp),
             ) {
                 HistoryFilter.entries.forEach {
@@ -123,8 +130,15 @@ fun HistoryScreen(
             }
 
             if (visible.isEmpty()) {
-                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                    EmptyHistory(filter, query)
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    // 아래를 64 비우고 가운데에 두되, 키보드가 올라와 좁으면 문구가 잘리지 않게 덜 비운다.
+                    val bottom = (maxHeight - EMPTY_RESULT_HEIGHT).coerceIn(0.dp, 64.dp)
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.fillMaxSize().padding(bottom = bottom),
+                    ) {
+                        EmptyHistory(filter, query)
+                    }
                 }
             } else {
                 HistoryTable(visible, selected, onSelect)
@@ -147,17 +161,17 @@ private fun filterRes(filter: HistoryFilter): Int = when (filter) {
 private fun EmptyHistory(filter: HistoryFilter, query: String) {
     when {
         query.isNotEmpty() -> EmptyResult(
-            icon = R.drawable.ic_note,
+            icon = R.drawable.ic_cup,
             title = stringResource(R.string.search_empty_title, query),
             description = stringResource(R.string.search_empty_body),
         )
         filter == HistoryFilter.ALL -> EmptyResult(
-            icon = R.drawable.ic_note,
+            icon = R.drawable.ic_cup,
             title = stringResource(R.string.empty_history_title),
             description = stringResource(R.string.empty_history_body),
         )
         else -> EmptyResult(
-            icon = R.drawable.ic_note,
+            icon = R.drawable.ic_cup,
             title = stringResource(
                 when (filter) {
                     HistoryFilter.COMPLETED -> R.string.empty_filter_completed
@@ -172,8 +186,11 @@ private fun EmptyHistory(filter: HistoryFilter, query: String) {
 /** 픽업 번호 검색. 숫자를 넣을 때마다 바로 거른다. */
 @Composable
 private fun SearchField(query: String, onChange: (String) -> Unit) {
+    var focused by remember { mutableStateOf(false) }
     BasicTextField(
         value = query,
+        modifier = Modifier.onFocusChanged { focused = it.isFocused },
+        cursorBrush = SolidColor(OrmoColors.FillBrand),
         onValueChange = { value -> onChange(value.filter(Char::isDigit).take(4)) },
         singleLine = true,
         textStyle = OrmoType.BodyMdRegular.copy(color = OrmoColors.TextPrimary),
@@ -185,7 +202,11 @@ private fun SearchField(query: String, onChange: (String) -> Unit) {
                 modifier = Modifier
                     .width(335.dp)
                     .height(48.dp)
-                    .border(1.dp, OrmoColors.FieldBorder, RoundedCornerShape(14.dp))
+                    .border(
+                        if (focused) 2.dp else 1.dp,
+                        if (focused) OrmoColors.FillBrand else OrmoColors.FieldBorder,
+                        RoundedCornerShape(14.dp),
+                    )
                     .padding(horizontal = 16.dp),
             ) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.size(24.dp)) {
@@ -248,7 +269,8 @@ private fun HistoryTable(orders: List<Order>, selected: Order?, onSelect: (Strin
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(64.dp)
+                        // 아래 구분선(1)까지 합쳐 64
+                        .height(63.dp)
                         .background(if (isSelected) OrmoColors.FillBrandWeak else Color.Transparent)
                         .clickable(role = Role.Button) { onSelect(order.orderNo) },
                 ) {
@@ -477,6 +499,8 @@ private fun Callout(title: String, body: String, tone: BadgeTone) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier
+            // 안내와 메뉴 사이는 20(상세의 간격 12에 8을 더한다).
+            .padding(bottom = 8.dp)
             .fillMaxWidth()
             .background(tone.background, RoundedCornerShape(16.dp))
             .padding(horizontal = 16.dp, vertical = 12.dp),

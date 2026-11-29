@@ -251,6 +251,7 @@ fun MenuScreen(
                             actions = actions,
                             onOpen = { editor = Editor.Option(it) },
                             selected = opened.name,
+                            nameOnly = true,
                             modifier = listModifier,
                         )
                         val group = optionGroups.firstOrNull { g -> g.options.any { it.name == opened.name } }
@@ -278,6 +279,7 @@ fun MenuScreen(
                             filter = OptionFilter.ALL,
                             actions = actions,
                             onOpen = { editor = Editor.Option(it) },
+                            nameOnly = true,
                             modifier = listModifier,
                         )
                         NewOptionPanel(
@@ -403,6 +405,8 @@ private fun OptionColumn(
     onOpen: (String) -> Unit,
     modifier: Modifier,
     selected: String? = null,
+    /** 그룹 머리에 필수 · 선택을 빼고 이름만 쓴다. */
+    nameOnly: Boolean = false,
 ) {
     Column(
         modifier = modifier
@@ -412,7 +416,7 @@ private fun OptionColumn(
     ) {
         groups.forEach { group ->
             // 걸러도 그룹 머리는 남긴다.
-            GroupHeader(group)
+            GroupHeader(group, nameOnly)
             val linked = menus.namesUsing(group.name)
             group.options
                 .filter {
@@ -448,9 +452,10 @@ private fun OptionColumn(
 }
 
 @Composable
-private fun GroupHeader(group: OptionGroup) {
+private fun GroupHeader(group: OptionGroup, nameOnly: Boolean) {
     val max = group.maxCount
     val text = when {
+        nameOnly -> group.name
         group.required -> stringResource(R.string.option_group_required, group.name)
         max != null -> stringResource(R.string.option_group_optional_max, group.name, max)
         else -> stringResource(R.string.option_group_optional, group.name)
@@ -480,7 +485,8 @@ internal fun categoryRes(category: MenuCategory): Int = when (category) {
 /** DS Tabs Fixed: 메뉴 | 옵션, 화면 폭 반반 */
 @Composable
 private fun SubTabs(selected: MenuSection, onSelect: (MenuSection) -> Unit) {
-    Column(Modifier.padding(top = 8.dp, bottom = 8.dp)) {
+    // 아래 내용은 구분선에서 바로 16 떨어진다.
+    Column(Modifier.padding(top = 8.dp)) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -583,11 +589,15 @@ private fun SaleRow(
             Text(
                 title,
                 style = OrmoType.BodyMdMedium,
-                color = if (soldOut || hidden) OrmoColors.TextTertiary else OrmoColors.TextPrimary,
+                color = if (soldOut || hidden) OrmoColors.TextQuaternary else OrmoColors.TextPrimary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(subtitle, style = OrmoType.BodySmRegular, color = OrmoColors.TextTertiary)
+            Text(
+                subtitle,
+                style = OrmoType.BodySmRegular,
+                color = if (soldOut || hidden) OrmoColors.TextQuaternary else OrmoColors.TextTertiary,
+            )
         }
         if (hidden) {
             Text(stringResource(R.string.menu_hidden), style = OrmoType.BodyMdRegular, color = OrmoColors.TextTertiary)

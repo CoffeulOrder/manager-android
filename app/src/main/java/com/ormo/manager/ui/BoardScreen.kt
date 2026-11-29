@@ -2,9 +2,12 @@ package com.ormo.manager.ui
 
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.keyframes
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -136,6 +139,30 @@ fun BoardScreen(
     }
 }
 
+/** 내려가기 650ms → 150ms 멈춤 → 올라오기 750ms, 1.6초마다 반복. 버튼은 그대로 두고 화살표만 움직인다. */
+@Composable
+private fun BouncingArrow(label: String) {
+    val drop by rememberInfiniteTransition(label = "arrow").animateFloat(
+        initialValue = 0f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            keyframes {
+                durationMillis = 1_600
+                0f at 0 using LinearOutSlowInEasing
+                6f at 650
+                6f at 800 using FastOutSlowInEasing
+                0f at 1_550
+            },
+        ),
+        label = "drop",
+    )
+    Image(
+        painter = painterResource(R.drawable.ic_arrow_down),
+        contentDescription = label,
+        modifier = Modifier.graphicsLayer { translationY = drop.dp.toPx() },
+    )
+}
+
 /** 불러오는 중(Figma 1.1.6): 열 제목만 보이고 카드 자리에 깜빡이는 뼈대를 둔다. */
 @Composable
 private fun LoadingBoard(showSkeleton: Boolean, modifier: Modifier = Modifier) {
@@ -194,6 +221,11 @@ private fun SkeletonBlock(modifier: Modifier, radius: Dp) {
     Box(modifier.background(OrmoColors.FillNeutralWeak, RoundedCornerShape(radius)))
 }
 
+/** "31번 주문 수락" */
+@Composable
+private fun cardAction(order: Order, actionRes: Int): String =
+    stringResource(R.string.card_action_description, order.pickupNo, stringResource(actionRes))
+
 @Composable
 private fun PendingCard(order: Order, now: Long, actions: BoardActions, offline: Boolean) {
     if (order.status == OrderStatus.CUSTOMER_CANCELED) {
@@ -213,6 +245,7 @@ private fun PendingCard(order: Order, now: Long, actions: BoardActions, offline:
     ) {
         ActionButton(
             text = stringResource(R.string.action_reject),
+            description = cardAction(order, R.string.action_reject),
             tone = ButtonTone.NEUTRAL_WEAK,
             onClick = { actions.onReject(order.orderNo) },
             dimmed = offline,
@@ -220,6 +253,7 @@ private fun PendingCard(order: Order, now: Long, actions: BoardActions, offline:
         )
         ActionButton(
             text = stringResource(R.string.action_accept),
+            description = cardAction(order, R.string.action_accept),
             tone = ButtonTone.BRAND,
             onClick = { actions.onAccept(order.orderNo) },
             dimmed = offline,
@@ -242,6 +276,7 @@ private fun PreparingCard(order: Order, now: Long, actions: BoardActions, offlin
     ) {
         ActionButton(
             text = stringResource(R.string.action_cooked),
+            description = cardAction(order, R.string.action_cooked),
             tone = ButtonTone.NEUTRAL,
             onClick = { actions.onCooked(order.orderNo) },
             dimmed = offline,
@@ -268,6 +303,7 @@ private fun ReadyCard(order: Order, now: Long, actions: BoardActions, offline: B
         if (overdue) {
             ActionButton(
                 text = stringResource(R.string.action_clean_up),
+                description = cardAction(order, R.string.action_clean_up),
                 tone = ButtonTone.NEUTRAL_WEAK,
                 onClick = { actions.onNoShow(order.orderNo) },
                 dimmed = offline,
@@ -276,6 +312,7 @@ private fun ReadyCard(order: Order, now: Long, actions: BoardActions, offline: B
         }
         ActionButton(
             text = stringResource(R.string.action_picked_up),
+            description = cardAction(order, R.string.action_picked_up),
             tone = ButtonTone.NEUTRAL,
             onClick = { actions.onPickedUp(order.orderNo) },
             dimmed = offline,
@@ -390,7 +427,7 @@ private fun ScrollableCards(
                         scope.launch { listState.animateScrollToItem(orders.lastIndex) }
                     },
             ) {
-                Image(painter = painterResource(R.drawable.ic_arrow_down), contentDescription = label)
+                BouncingArrow(label)
             }
         }
     }

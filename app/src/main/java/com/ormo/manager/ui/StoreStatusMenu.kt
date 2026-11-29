@@ -1,5 +1,8 @@
 package com.ormo.manager.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,10 +19,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -39,9 +46,17 @@ fun StoreStatusMenu(
     modifier: Modifier = Modifier,
 ) {
     val shape = RoundedCornerShape(20.dp)
+    val appear = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { appear.animateTo(1f, tween(150, easing = LinearOutSlowInEasing)) }
     Column(
         verticalArrangement = Arrangement.spacedBy(2.dp),
         modifier = modifier
+            .graphicsLayer {
+                alpha = appear.value
+                // 흐려진 동안에도 바깥 그림자가 잘리지 않게 한다.
+                compositingStrategy = CompositingStrategy.ModulateAlpha
+                translationY = (appear.value - 1f) * 8.dp.toPx()
+            }
             .width(240.dp)
             .shadow(16.dp, shape)
             .background(OrmoColors.BackgroundDefault, shape)

@@ -1,5 +1,7 @@
 package com.ormo.manager.ui
 
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -22,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -29,6 +32,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
@@ -72,8 +76,12 @@ internal fun DialogSurface(
         ),
     ) {
         val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        // 뒤를 어둡게 하는 것도 200ms 동안 나타난다(닫힐 때는 창과 함께 바로 걷힌다).
+        LaunchedEffect(window) {
+            animate(0f, OrmoColors.Dim, animationSpec = tween(200)) { value, _ -> window?.setDimAmount(value) }
+        }
         SideEffect {
-            window?.setDimAmount(OrmoColors.Dim)
+            window?.setWindowAnimations(R.style.Animation_OrmoManager_Dialog)
             // 새 창에서도 시스템 바를 숨긴 상태를 유지한다.
             window?.let(::hideSystemBars)
         }
@@ -310,6 +318,7 @@ fun RefundDialog(
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             FieldLabel(stringResource(R.string.refund_memo_label))
             BasicTextField(
+                cursorBrush = SolidColor(OrmoColors.FillBrand),
                 value = memo,
                 onValueChange = { memo = it.take(100) },
                 singleLine = true,
