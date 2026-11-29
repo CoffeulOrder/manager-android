@@ -24,6 +24,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
@@ -56,6 +58,8 @@ fun ActionButton(
     enabled: Boolean = true,
     /** 흐리게 보이지만 눌린다. 눌렀을 때 왜 안 되는지 알려줄 때 쓴다(인터넷 끊김). */
     dimmed: Boolean = false,
+    /** 화면 읽기에서 [text] 대신 읽을 말. 같은 이름의 버튼이 여러 개일 때 쓴다. */
+    description: String? = null,
 ) {
     Box(
         contentAlignment = Alignment.Center,
@@ -65,6 +69,9 @@ fun ActionButton(
             // DS Disabled: 색과 관계없이 연한 회색 바탕 + 흐린 글자
             .background(if (enabled && !dimmed) tone.background else OrmoColors.FillNeutralWeak)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .then(
+                if (description == null) Modifier else Modifier.semantics { contentDescription = description },
+            )
             .padding(horizontal = 16.dp),
     ) {
         Text(

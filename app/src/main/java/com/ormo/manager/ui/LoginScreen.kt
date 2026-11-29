@@ -42,6 +42,7 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -307,6 +308,7 @@ internal fun AuthField(
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(label, style = OrmoType.BodySmSemibold, color = OrmoColors.TextSecondary)
         BasicTextField(
+            cursorBrush = SolidColor(OrmoColors.FillBrand),
             value = value,
             onValueChange = onValueChange,
             singleLine = true,

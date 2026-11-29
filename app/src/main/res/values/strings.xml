@@ -46,6 +46,8 @@
     <string name="action_cooked">조리 완료</string>
     <string name="action_picked_up">픽업 완료</string>
     <string name="action_clean_up">정리하기</string>
+    <!-- 화면 읽기: "31번 주문 수락" -->
+    <string name="card_action_description">%1$d번 주문 %2$s</string>
     <string name="action_refund">환불하기</string>
 
     <!-- 오늘 내역 -->
@@ -118,7 +120,7 @@
     <string name="close_body">마감하면 고객이 주문할 수 없어요</string>
     <string name="close_confirm">마감하기</string>
     <string name="close_pending_title">접수 대기 주문이 %1$d건 있어요</string>
-    <string name="close_pending_body">마감하면 남은 주문을 모두 취소하고 고객에게 전액 환불해요</string>
+    <string name="close_pending_body">마감하면 남은 주문을 모두 취소하고\n고객에게 전액 환불해요</string>
     <string name="close_pending_confirm">모두 취소하기</string>
 
     <!-- 메뉴 관리 -->
@@ -199,7 +201,7 @@
     <string name="sales_calendar">달력</string>
     <string name="sales_top_menus">많이 팔린 메뉴</string>
     <string name="sales_best_days">매출이 많았던 날</string>
-    <string name="sales_empty_title">이날은 주문이 없었어요</string>
+    <string name="sales_empty_title">이날은 주문이 없어요</string>
     <string name="sales_empty_body">쉬는 날이거나 주문을 받지 않은 날이에요</string>
     <string-array name="weekdays_from_monday">
         <item>월</item>
@@ -384,7 +386,7 @@
 
     <!-- 미수령 정리 · 자동 취소 확인창 -->
     <string name="dialog_no_show_title">%1$d번 주문을 미수령으로 정리할까요?</string>
-    <string name="dialog_no_show_body">정리하면 되돌릴 수 없고, 결제 금액은 환불되지 않아요</string>
+    <string name="dialog_no_show_body">정리하면 되돌릴 수 없고,\n결제 금액은 환불되지 않아요</string>
     <string name="dialog_expired_title">%1$d번 주문은 시간이 지나 자동으로 취소됐어요</string>
     <string name="dialog_expired_body">결제 금액은 고객에게 자동으로 환불돼요</string>
 

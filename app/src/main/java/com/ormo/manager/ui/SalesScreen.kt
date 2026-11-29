@@ -27,7 +27,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -87,8 +86,12 @@ fun SalesScreen(
     val zone = ZoneId.systemDefault()
     val today = businessDateOf(now, zone)
     var period by rememberSaveable { mutableStateOf(SalesPeriod.DAY) }
-    var anchorDay by rememberSaveable { mutableLongStateOf(today.toEpochDay()) }
-    val anchor = LocalDate.ofEpochDay(anchorDay)
+    // null이면 오늘. 날짜를 굳혀 두지 않아, 탭을 다녀오는 사이 날이 바뀌어도 오늘을 보여준다.
+    var pickedDay by rememberSaveable { mutableStateOf<Long?>(null) }
+    val anchor = pickedDay?.let(LocalDate::ofEpochDay) ?: today
+    fun show(date: LocalDate) {
+        pickedDay = date.takeIf { it.isBefore(today) }?.toEpochDay()
+    }
 
     val live = remember(orders, today) {
         todaySales(
@@ -104,7 +107,7 @@ fun SalesScreen(
         SalesPeriod.MONTH -> daysOf(YearMonth.from(anchor))
     }
     // 매출 화면에 들어오거나 기간을 바꿀 때마다 불러온다.
-    LaunchedEffect(period, anchorDay, today) { onLoad(dates, today) }
+    LaunchedEffect(period, anchor, today) { onLoad(dates, today) }
     // 다른 기간의 값은 보여주지 않는다. 오늘은 앱 안의 주문으로 계산한다.
     val days = (load as? SalesLoad.Loaded)
         ?.takeIf { it.dates == dates }
@@ -117,12 +120,12 @@ fun SalesScreen(
             SalesPeriod.WEEK -> anchor.plusWeeks(step)
             SalesPeriod.MONTH -> anchor.plusMonths(step)
         }
-        anchorDay = minOf(moved, today).toEpochDay()
+        show(moved)
     }
 
     fun openDay(date: LocalDate) {
         if (date.isAfter(today)) return
-        anchorDay = date.toEpochDay()
+        show(date)
         period = SalesPeriod.DAY
     }
 
@@ -147,7 +150,7 @@ fun SalesScreen(
                 selected = period.ordinal,
                 onSelect = {
                     period = SalesPeriod.entries[it]
-                    anchorDay = today.toEpochDay()
+                    pickedDay = null
                 },
                 height = 48.dp,
                 textStyle = OrmoType.BodyMdSemibold,
@@ -175,7 +178,12 @@ fun SalesScreen(
             StatCard(stringResource(R.string.sales_orders), stringResource(R.string.sales_count, summary.orderCount))
             StatCard(
                 stringResource(R.string.sales_refunds),
-                stringResource(R.string.sales_refund_value, summary.refundCount, formatWon(summary.refundAmount)),
+                // 환불이 없으면 금액 없이 "0건"
+                if (summary.refundCount == 0) {
+                    stringResource(R.string.sales_count, 0)
+                } else {
+                    stringResource(R.string.sales_refund_value, summary.refundCount, formatWon(summary.refundAmount))
+                },
             )
         }
 
@@ -184,7 +192,7 @@ fun SalesScreen(
             Card(Modifier.fillMaxSize()) {
                 Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                     EmptyResult(
-                        icon = R.drawable.ic_note,
+                        icon = R.drawable.ic_info,
                         title = stringResource(R.string.sales_empty_title),
                         description = stringResource(R.string.sales_empty_body),
                     )
@@ -346,7 +354,7 @@ private fun androidx.compose.foundation.layout.RowScope.StatCard(label: String, 
                 .padding(horizontal = 24.dp),
         ) {
             Text(label, style = OrmoType.BodyLgSemibold, color = OrmoColors.TextPrimary, modifier = Modifier.weight(1f))
-            Text(value, style = OrmoType.BodyXlBold, color = OrmoColors.TextPrimary, maxLines = 1)
+            Text(value, style = OrmoType.BodyXlBold, color = OrmoColors.TextSecondary, maxLines = 1)
         }
     }
 }
@@ -358,7 +366,7 @@ private fun Card(modifier: Modifier = Modifier, content: @Composable () -> Unit)
 
 @Composable
 private fun ChartHeader(period: SalesPeriod, monthView: MonthView, onMonthViewChange: (MonthView) -> Unit) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
+    Row(verticalAlignment = Alignment.Top) {
         Text(
             text = stringResource(
                 when (period) {
@@ -480,7 +488,7 @@ private fun BarChart(
     }
 }
 
-private val CALENDAR_MIN_ROW_HEIGHT = 48.dp
+private val CALENDAR_MIN_ROW_HEIGHT = 52.dp
 
 /** 일요일부터 시작하는 달력. 가장 많이 판 날은 파랗게 표시한다. */
 @Composable
@@ -525,7 +533,8 @@ private fun Calendar(days: List<DaySales>, onDayClick: (LocalDate) -> Unit) {
                                 val best = max > 0 && day.total == max
                                 Column(
                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center,
+                                    // 날짜와 금액 사이 4
+                                    verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
                                     modifier = Modifier
                                         .weight(1f)
                                         .fillMaxHeight()

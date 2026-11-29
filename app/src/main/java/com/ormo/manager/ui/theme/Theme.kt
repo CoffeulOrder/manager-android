@@ -40,6 +40,7 @@ object OrmoColors {
     val TextPrimary = Color(0xCC000C1E)
     val TextSecondary = Color(0xB2031228)
     val TextTertiary = Color(0x9400132B)
+    val TextQuaternary = Color(0x75031832)
     val TextBrand = Color(0xFF006BDF)
     val TextDanger = Color(0xFFE42939)
     val TextWarning = Color(0xFFDD7D02)

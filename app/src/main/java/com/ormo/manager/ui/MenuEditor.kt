@@ -41,6 +41,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.graphics.StrokeCap
@@ -787,6 +788,7 @@ private fun FormField(
     var focused by remember { mutableStateOf(false) }
     val focusManager = LocalFocusManager.current
     BasicTextField(
+        cursorBrush = SolidColor(OrmoColors.FillBrand),
         value = value,
         onValueChange = onValueChange,
         singleLine = true,
@@ -825,6 +827,7 @@ private fun PriceField(
     val shown = if (value.text == text) value else TextFieldValue(text, TextRange(text.length))
 
     BasicTextField(
+        cursorBrush = SolidColor(OrmoColors.FillBrand),
         value = shown,
         onValueChange = { new ->
             value = new

@@ -33,6 +33,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringArrayResource
@@ -346,6 +347,7 @@ private fun TimeField(
     }
 
     BasicTextField(
+        cursorBrush = SolidColor(OrmoColors.FillBrand),
         value = value,
         onValueChange = { new ->
             if (new.text == value.text) {

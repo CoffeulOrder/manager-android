@@ -28,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -94,6 +95,7 @@ fun ManagerScreen(
     var wasUnderMaintenance by rememberSaveable { mutableStateOf(false) }
 
     var tab by rememberSaveable { mutableStateOf(ManagerTab.ORDERS) }
+    val tabStates = rememberSaveableStateHolder()
     var selectedOrderNo by rememberSaveable { mutableStateOf<String?>(null) }
     var snacks by remember { mutableStateOf(emptyList<Snack>()) }
     var snackSeq by remember { mutableIntStateOf(0) }
@@ -404,70 +406,75 @@ fun ManagerScreen(
                         onChangePin = pinViewModel::requestChange,
                         onLogout = onLogout,
                     )
-                } else if (tab == ManagerTab.SALES) {
-                    SalesScreen(
-                        orders = allOrders,
-                        now = now,
-                        monthView = monthView,
-                        onMonthViewChange = { monthView = it },
-                        load = salesLoad,
-                        onLoad = salesViewModel::load,
-                        onRetry = salesViewModel::retry,
-                        bottomInset = persistentSnackHeight,
-                    )
-                } else if (tab == ManagerTab.MENU) {
-                    MenuScreen(
-                        bottomInset = persistentSnackHeight,
-                        menus = menus,
-                        optionGroups = optionGroups,
-                        access = MenuAccess(
-                            canEdit = state.storeStatus == StoreStatus.Closed,
-                            unlocked = pin.unlocked,
-                            onRequestUnlock = pinViewModel::request,
-                            onLocked = { showSnack(menuLockedMessage) },
-                        ),
-                        actions = MenuActions(
-                            onSoldOutChange = viewModel::onSoldOutChange,
-                            onOptionSoldOutChange = viewModel::onOptionSoldOutChange,
-                            onOptionMenuSoldOutChange = viewModel::onOptionMenuSoldOutChange,
-                            onSaveMenu = viewModel::onSaveMenu,
-                            onDeleteMenu = viewModel::onDeleteMenu,
-                            onAddOptionGroup = viewModel::onAddOptionGroup,
-                            onUploadPhoto = photoStore::upload,
-                            onNoCamera = { showSnack(noCameraMessage, critical = true) },
-                            onEditorOpenChange = { menuEditing = it },
-                        ),
-                    )
-                } else if (tab == ManagerTab.HISTORY) {
-                    HistoryScreen(
-                        orders = state.history,
-                        selectedOrderNo = selectedOrderNo,
-                        onSelect = { selectedOrderNo = it },
-                        onRefund = viewModel::onRefundClick,
-                        offline = state.offline,
-                        bottomInset = persistentSnackHeight,
-                    )
                 } else {
-                    BoardScreen(
-                        pending = state.pending,
-                        preparing = state.preparing,
-                        ready = state.ready,
-                        now = now,
-                        actions = BoardActions(
-                            onReject = viewModel::onRejectClick,
-                            onAccept = viewModel::onAccept,
-                            onCooked = viewModel::onCooked,
-                            onPickedUp = viewModel::onPickedUp,
-                            onNoShow = viewModel::onNoShowClick,
-                        ),
-                        showNewestPending = showNewestPending,
-                        onNewestPendingShown = { showNewestPending = false },
-                        storeClosed = state.storeStatus == StoreStatus.Closed,
-                        offline = state.offline,
-                        load = state.load,
-                        pendingInset = persistentSnackHeight,
-                        preparingInset = if (reachesSecondColumn) persistentSnackHeight else 0.dp,
-                    )
+                    // 탭을 옮겨 다녀와도 탭마다 고른 값과 스크롤 위치는 그대로 둔다(Figma 1.2.2).
+                    tabStates.SaveableStateProvider(tab) {
+                        if (tab == ManagerTab.SALES) {
+                            SalesScreen(
+                                orders = allOrders,
+                                now = now,
+                                monthView = monthView,
+                                onMonthViewChange = { monthView = it },
+                                load = salesLoad,
+                                onLoad = salesViewModel::load,
+                                onRetry = salesViewModel::retry,
+                                bottomInset = persistentSnackHeight,
+                            )
+                        } else if (tab == ManagerTab.MENU) {
+                            MenuScreen(
+                                bottomInset = persistentSnackHeight,
+                                menus = menus,
+                                optionGroups = optionGroups,
+                                access = MenuAccess(
+                                    canEdit = state.storeStatus == StoreStatus.Closed,
+                                    unlocked = pin.unlocked,
+                                    onRequestUnlock = pinViewModel::request,
+                                    onLocked = { showSnack(menuLockedMessage) },
+                                ),
+                                actions = MenuActions(
+                                    onSoldOutChange = viewModel::onSoldOutChange,
+                                    onOptionSoldOutChange = viewModel::onOptionSoldOutChange,
+                                    onOptionMenuSoldOutChange = viewModel::onOptionMenuSoldOutChange,
+                                    onSaveMenu = viewModel::onSaveMenu,
+                                    onDeleteMenu = viewModel::onDeleteMenu,
+                                    onAddOptionGroup = viewModel::onAddOptionGroup,
+                                    onUploadPhoto = photoStore::upload,
+                                    onNoCamera = { showSnack(noCameraMessage, critical = true) },
+                                    onEditorOpenChange = { menuEditing = it },
+                                ),
+                            )
+                        } else if (tab == ManagerTab.HISTORY) {
+                            HistoryScreen(
+                                orders = state.history,
+                                selectedOrderNo = selectedOrderNo,
+                                onSelect = { selectedOrderNo = it },
+                                onRefund = viewModel::onRefundClick,
+                                offline = state.offline,
+                                bottomInset = persistentSnackHeight,
+                            )
+                        } else {
+                            BoardScreen(
+                                pending = state.pending,
+                                preparing = state.preparing,
+                                ready = state.ready,
+                                now = now,
+                                actions = BoardActions(
+                                    onReject = viewModel::onRejectClick,
+                                    onAccept = viewModel::onAccept,
+                                    onCooked = viewModel::onCooked,
+                                    onPickedUp = viewModel::onPickedUp,
+                                    onNoShow = viewModel::onNoShowClick,
+                                ),
+                                showNewestPending = showNewestPending,
+                                onNewestPendingShown = { showNewestPending = false },
+                                storeClosed = state.storeStatus == StoreStatus.Closed,
+                                offline = state.offline,
+                                load = state.load,
+                                pendingInset = persistentSnackHeight,
+                                preparingInset = if (reachesSecondColumn) persistentSnackHeight else 0.dp,
+                            )
+                        }
+                    }
                 }
 
                 // 알림은 왼쪽 아래에 온 순서대로 위로 쌓인다(최대 3개).
@@ -479,116 +486,111 @@ fun ManagerScreen(
                 ) {
                     shownSnacks.asReversed().forEach { snack ->
                         key(snack.key) {
-                            val millis = snack.kind.millis
-                            if (millis != null) {
-                                LaunchedEffect(Unit) {
-                                    delay(millis)
-                                    snacks = snacks.dismiss(snack.key)
-                                }
-                            }
                             val dismiss = { snacks = snacks.dismiss(snack.key) }
-                            when (snack.kind) {
-                                SnackKind.MENU_DELETED -> OrmoSnackbar(
-                                    message = snack.message,
-                                    icon = SnackIcon.POSITIVE,
-                                    onDismiss = dismiss,
-                                    actionText = stringResource(R.string.snackbar_undo),
-                                    onAction = {
-                                        snack.removedMenu?.let(viewModel::onRestoreMenu)
-                                        dismiss()
-                                    },
-                                )
-                                SnackKind.CONNECTION -> OrmoSnackbar(
-                                    message = stringResource(R.string.snackbar_offline),
-                                    icon = SnackIcon.CRITICAL,
-                                    swipeable = false,
-                                    onDismiss = {},
-                                )
-                                SnackKind.STORE -> {
-                                    val status = state.storeStatus
-                                    val until = (status as? StoreStatus.Paused)?.until
-                                    OrmoSnackbar(
-                                        message = when {
-                                            status == StoreStatus.Closed -> stringResource(R.string.snackbar_closed)
-                                            until != null ->
-                                                stringResource(R.string.snackbar_paused_until, formatClock(until))
-                                            else -> stringResource(R.string.snackbar_paused)
-                                        },
-                                        icon = SnackIcon.NONE,
-                                        swipeable = false,
-                                        onDismiss = {},
-                                        actionText = stringResource(
-                                            if (status == StoreStatus.Closed) {
-                                                R.string.snackbar_start_store
-                                            } else {
-                                                R.string.snackbar_take_orders
-                                            },
-                                        ),
-                                        onAction = viewModel::onOpenStore,
-                                    )
-                                }
-                                SnackKind.NEW_ORDER -> {
-                                    val onBoard = tab == ManagerTab.ORDERS
-                                    OrmoSnackbar(
-                                        message = stringResource(R.string.snackbar_new_orders, state.newOrderCount),
-                                        icon = SnackIcon.BELL,
-                                        ringCount = ringCount,
-                                        // 밀거나 [닫기]를 누르면 알림음이 멈춘다.
-                                        onDismiss = viewModel::onNewOrdersSeen,
-                                        actionText = stringResource(
-                                            if (onBoard) R.string.dialog_close else R.string.snackbar_view_orders,
-                                        ),
-                                        onAction = {
-                                            if (!onBoard) {
-                                                tab = ManagerTab.ORDERS
-                                                showNewestPending = true
-                                            }
-                                            viewModel.onNewOrdersSeen()
-                                        },
-                                    )
-                                }
-                                SnackKind.SOUND_OFF -> OrmoSnackbar(
-                                    message = stringResource(R.string.snackbar_sound_off),
-                                    icon = SnackIcon.CRITICAL,
-                                    onDismiss = {
-                                        soundOffDismissed = true
-                                        dismiss()
-                                    },
-                                    actionText = stringResource(R.string.snackbar_sound_on_action),
-                                    onAction = {
-                                        sound.turnUp()
-                                        sound.playAlert()
-                                    },
-                                )
-                                SnackKind.UNDO -> state.undo?.let { undo ->
-                                    OrmoSnackbar(
-                                        message = stringResource(
-                                            R.string.snackbar_cooked,
-                                            undo.pickupNo,
-                                            undo.secondsLeft,
-                                        ),
+                            SnackSlot(timeoutMillis = snack.kind.millis, onTimeout = dismiss) {
+                                when (snack.kind) {
+                                    SnackKind.MENU_DELETED -> OrmoSnackbar(
+                                        message = snack.message,
                                         icon = SnackIcon.POSITIVE,
-                                        // 밀어서 닫아도 10초 뒤 확정은 그대로 진행된다.
                                         onDismiss = dismiss,
                                         actionText = stringResource(R.string.snackbar_undo),
-                                        onAction = viewModel::onUndoCooked,
+                                        onAction = {
+                                            snack.removedMenu?.let(viewModel::onRestoreMenu)
+                                            dismiss()
+                                        },
+                                    )
+                                    SnackKind.CONNECTION -> OrmoSnackbar(
+                                        message = stringResource(R.string.snackbar_offline),
+                                        icon = SnackIcon.CRITICAL,
+                                        swipeable = false,
+                                        onDismiss = {},
+                                    )
+                                    SnackKind.STORE -> {
+                                        val status = state.storeStatus
+                                        val until = (status as? StoreStatus.Paused)?.until
+                                        OrmoSnackbar(
+                                            message = when {
+                                                status == StoreStatus.Closed -> stringResource(R.string.snackbar_closed)
+                                                until != null ->
+                                                    stringResource(R.string.snackbar_paused_until, formatClock(until))
+                                                else -> stringResource(R.string.snackbar_paused)
+                                            },
+                                            icon = SnackIcon.NONE,
+                                            swipeable = false,
+                                            onDismiss = {},
+                                            actionText = stringResource(
+                                                if (status == StoreStatus.Closed) {
+                                                    R.string.snackbar_start_store
+                                                } else {
+                                                    R.string.snackbar_take_orders
+                                                },
+                                            ),
+                                            onAction = viewModel::onOpenStore,
+                                        )
+                                    }
+                                    SnackKind.NEW_ORDER -> {
+                                        val onBoard = tab == ManagerTab.ORDERS
+                                        OrmoSnackbar(
+                                            message = stringResource(R.string.snackbar_new_orders, state.newOrderCount),
+                                            icon = SnackIcon.BELL,
+                                            ringCount = ringCount,
+                                            // 밀거나 [닫기]를 누르면 알림음이 멈춘다.
+                                            onDismiss = viewModel::onNewOrdersSeen,
+                                            actionText = stringResource(
+                                                if (onBoard) R.string.dialog_close else R.string.snackbar_view_orders,
+                                            ),
+                                            onAction = {
+                                                if (!onBoard) {
+                                                    tab = ManagerTab.ORDERS
+                                                    showNewestPending = true
+                                                }
+                                                viewModel.onNewOrdersSeen()
+                                            },
+                                        )
+                                    }
+                                    SnackKind.SOUND_OFF -> OrmoSnackbar(
+                                        message = stringResource(R.string.snackbar_sound_off),
+                                        icon = SnackIcon.CRITICAL,
+                                        onDismiss = {
+                                            soundOffDismissed = true
+                                            dismiss()
+                                        },
+                                        actionText = stringResource(R.string.snackbar_sound_on_action),
+                                        onAction = {
+                                            sound.turnUp()
+                                            sound.playAlert()
+                                        },
+                                    )
+                                    SnackKind.UNDO -> state.undo?.let { undo ->
+                                        OrmoSnackbar(
+                                            message = stringResource(
+                                                R.string.snackbar_cooked,
+                                                undo.pickupNo,
+                                                undo.secondsLeft,
+                                            ),
+                                            icon = SnackIcon.POSITIVE,
+                                            // 밀어서 닫아도 10초 뒤 확정은 그대로 진행된다.
+                                            onDismiss = dismiss,
+                                            actionText = stringResource(R.string.snackbar_undo),
+                                            onAction = viewModel::onUndoCooked,
+                                        )
+                                    }
+                                    SnackKind.INFO, SnackKind.ACTION -> OrmoSnackbar(
+                                        message = snack.message,
+                                        icon = if (snack.critical) SnackIcon.CRITICAL else SnackIcon.POSITIVE,
+                                        onDismiss = dismiss,
+                                        actionText = when {
+                                            snack.viewOrders -> stringResource(R.string.snackbar_view_orders)
+                                            snack.orderNo != null -> stringResource(R.string.snackbar_retry)
+                                            else -> null
+                                        },
+                                        onAction = {
+                                            if (snack.viewOrders) tab = ManagerTab.ORDERS
+                                            snack.orderNo?.let(viewModel::retry)
+                                            dismiss()
+                                        },
                                     )
                                 }
-                                SnackKind.INFO, SnackKind.ACTION -> OrmoSnackbar(
-                                    message = snack.message,
-                                    icon = if (snack.critical) SnackIcon.CRITICAL else SnackIcon.POSITIVE,
-                                    onDismiss = dismiss,
-                                    actionText = when {
-                                        snack.viewOrders -> stringResource(R.string.snackbar_view_orders)
-                                        snack.orderNo != null -> stringResource(R.string.snackbar_retry)
-                                        else -> null
-                                    },
-                                    onAction = {
-                                        if (snack.viewOrders) tab = ManagerTab.ORDERS
-                                        snack.orderNo?.let(viewModel::retry)
-                                        dismiss()
-                                    },
-                                )
                             }
                         }
                     }
