@@ -295,6 +295,11 @@ fun ManagerScreen(
                 )
                 is OrderEvent.BlockedOffline -> showOfflineBlocked(event.forOrders)
                 OrderEvent.Reconnected -> showSnack(resources.getString(R.string.snackbar_reconnected))
+                is OrderEvent.StoreChangeFailed -> showSnack(
+                    event.serverMessage ?: resources.getString(R.string.snackbar_store_failed),
+                    critical = true,
+                    retryOrderNo = OrderViewModel.STORE_RETRY_KEY,
+                )
                 is OrderEvent.PaymentCancelFailed -> showSnack(
                     resources.getString(R.string.snackbar_payment_failed, event.pickupNo),
                     critical = true,

@@ -3,13 +3,14 @@ package com.ormo.manager.ui
 import com.ormo.manager.data.InMemoryMenuRepository
 import com.ormo.manager.data.InMemoryOrderRepository
 import com.ormo.manager.data.OrderRepository
+import com.ormo.manager.data.RemoteStoreStatus
+import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.domain.AUTO_CANCEL_MILLIS
 import com.ormo.manager.domain.MenuCategory
 import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.MenuOption
-import com.ormo.manager.domain.OptionGroup
-import com.ormo.manager.domain.countUsing
 import com.ormo.manager.domain.NO_SHOW_MILLIS
+import com.ormo.manager.domain.OptionGroup
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderLine
 import com.ormo.manager.domain.OrderStatus
@@ -18,6 +19,8 @@ import com.ormo.manager.domain.PickupMethod
 import com.ormo.manager.domain.RefundReason
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.domain.StoreStatus
+import com.ormo.manager.domain.countUsing
+import com.ormo.manager.network.ApiException
 import com.ormo.manager.payment.PaymentGateway
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -36,6 +39,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
 import java.time.ZoneOffset
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -106,6 +110,203 @@ class OrderViewModelTest {
 
     private fun OrderViewModel.status(no: String): OrderStatus =
         with(uiState.value) { pending + preparing + ready + history }.first { it.orderNo == no }.status
+
+    // ---- 영업 상태: 서버 ----
+
+    private class RecordingStore(var remote: RemoteStoreStatus = RemoteStoreStatus.OPEN) : StoreGateway {
+        val changes = mutableListOf<RemoteStoreStatus>()
+        var fetches = 0
+        var failure: Throwable? = null
+
+        /** 있으면 답을 미룬다. */
+        var gate: CompletableDeferred<Unit>? = null
+
+        override suspend fun fetchStatus(): Result<RemoteStoreStatus> {
+            fetches += 1
+            val answer = failure?.let { Result.failure(it) } ?: Result.success(remote)
+            gate?.await()
+            return answer
+        }
+
+        override suspend fun changeStatus(to: RemoteStoreStatus): Result<Unit> {
+            changes += to
+            gate?.await()
+            failure?.let { return Result.failure(it) }
+            remote = to
+            return Result.success(Unit)
+        }
+    }
+
+    private fun serverViewModel(server: RecordingStore, vararg orders: Order) = OrderViewModel(
+        repository = InMemoryOrderRepository(orders.toList()) { now },
+        paymentGateway = gateway,
+        clock = { now },
+        storeGateway = server,
+    )
+
+    private fun serverRejects(message: String) =
+        ApiException.Rejected(429, "C005", message, null, emptyList())
+
+    @Test
+    fun serverStore_isReadOnLoad_withoutPauseDetails() = runTest {
+        val server = RecordingStore(RemoteStoreStatus.PAUSED)
+        val vm = serverViewModel(server)
+
+        vm.reload()
+
+        assertEquals(StoreStatus.Paused(null, null), vm.uiState.value.storeStatus)
+        assertEquals(BoardLoad.DONE, vm.uiState.value.load)
+        assertTrue(server.changes.isEmpty())
+    }
+
+    @Test
+    fun serverStore_boardWaitsUntilStatusArrives() = runTest {
+        val server = RecordingStore(RemoteStoreStatus.CLOSED).apply { failure = IOException() }
+        val vm = serverViewModel(server)
+
+        vm.reload()
+        assertEquals(BoardLoad.WAITING, vm.uiState.value.load)
+        advanceTimeBy(10_001)
+        assertEquals(BoardLoad.SLOW, vm.uiState.value.load)
+
+        server.failure = null
+        advanceTimeBy(OrderViewModel.STORE_LOAD_RETRY_MILLIS)
+
+        assertEquals(BoardLoad.DONE, vm.uiState.value.load)
+        assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+    }
+
+    @Test
+    fun serverStore_changesApplyOnlyAfterTheServerAccepts() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server)
+        val events = collectEvents(vm)
+        server.gate = CompletableDeferred()
+
+        vm.onPauseClick()
+        vm.onPauseConfirm(20, PauseReason.BUSY)
+        assertNull("창은 바로 닫는다", vm.uiState.value.storeDialog)
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+        assertEquals("답을 기다리는 동안은 더 보내지 않는다", listOf(RemoteStoreStatus.PAUSED), server.changes)
+
+        server.gate!!.complete(Unit)
+
+        assertEquals(StoreStatus.Paused(START + 20 * 60_000L, PauseReason.BUSY), vm.uiState.value.storeStatus)
+        vm.onOpenStore()
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        assertEquals(listOf<OrderEvent>(OrderEvent.StoreResumed(automatic = false)), events)
+    }
+
+    @Test
+    fun serverStore_failureKeepsStatus_andCanBeRetried() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server)
+        val events = collectEvents(vm)
+        server.failure = serverRejects("잠시 후 다시 시도해 주세요.")
+
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        assertEquals(listOf<OrderEvent>(OrderEvent.StoreChangeFailed("잠시 후 다시 시도해 주세요.")), events)
+
+        server.failure = null
+        vm.retry(OrderViewModel.STORE_RETRY_KEY)
+        assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+    }
+
+    @Test
+    fun serverStore_oldRetryDoesNothingAfterALaterChange() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server)
+        server.failure = IOException()
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+        server.failure = null
+        vm.onPauseClick()
+        vm.onPauseConfirm(null, PauseReason.BUSY)
+
+        vm.retry(OrderViewModel.STORE_RETRY_KEY)
+
+        assertTrue(vm.uiState.value.storeStatus is StoreStatus.Paused)
+        assertEquals(listOf(RemoteStoreStatus.CLOSED, RemoteStoreStatus.PAUSED), server.changes)
+    }
+
+    @Test
+    fun serverStore_closingCancelsPendingFirst() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server, order("a"))
+
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+        assertTrue(server.changes.isEmpty())
+        vm.onCancelPendingAndClose()
+
+        assertEquals(OrderStatus.REJECTED, vm.status("a"))
+        assertEquals(listOf(RemoteStoreStatus.CLOSED), server.changes)
+        assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+    }
+
+    @Test
+    fun serverStore_autoReopenRetries_butReportsFailureOnce() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server)
+        val events = collectEvents(vm)
+        vm.onPauseClick()
+        vm.onPauseConfirm(10, PauseReason.BUSY)
+        server.failure = IOException()
+        now = START + 10 * 60_000L
+
+        vm.onTick()
+        vm.onTick()
+        now += OrderViewModel.AUTO_REOPEN_RETRY_MILLIS
+        vm.onTick()
+
+        assertEquals(2, server.changes.count { it == RemoteStoreStatus.OPEN })
+        assertEquals(listOf<OrderEvent>(OrderEvent.StoreChangeFailed(null)), events)
+        assertTrue(vm.uiState.value.storeStatus is StoreStatus.Paused)
+
+        server.failure = null
+        now += OrderViewModel.AUTO_REOPEN_RETRY_MILLIS
+        vm.onTick()
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        assertEquals(OrderEvent.StoreResumed(automatic = true), events.last())
+    }
+
+    @Test
+    fun serverStore_followsChangesMadeElsewhere_everyThirtySeconds() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server)
+        vm.onTick()
+        server.remote = RemoteStoreStatus.CLOSED
+        now += OrderViewModel.STORE_SYNC_MILLIS - 1
+        vm.onTick()
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+
+        now += 1
+        vm.onTick()
+
+        assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+        assertEquals(2, server.fetches)
+    }
+
+    @Test
+    fun serverStore_lateAnswerDoesNotUndoALocalChange() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server)
+        val gate = CompletableDeferred<Unit>()
+        server.gate = gate
+        vm.onTick() // "영업 중"이라는 답이 늦게 온다.
+        server.gate = null
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+
+        gate.complete(Unit)
+
+        assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+    }
 
     // ---- 접수 대기 ----
 
