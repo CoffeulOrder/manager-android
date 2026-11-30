@@ -3,6 +3,7 @@ package com.ormo.manager.data
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderLine
 import com.ormo.manager.domain.OrderStatus
+import com.ormo.manager.domain.PickupMethod
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.network.ApiClient
 import com.ormo.manager.network.ApiCode
@@ -19,12 +20,18 @@ import java.time.ZoneOffset
 /** MS-20 응답 */
 private data class BoardResponse(val serverTime: OffsetDateTime?, val orders: List<BoardItem?>?)
 
+/** [customerName] 아래의 항목은 새 서버에만 있다(B1 · B2 · B6). */
 private data class BoardItem(
     val orderId: Long?,
     val pickupNo: Int?,
     val status: String?,
     val placedAt: OffsetDateTime?,
     val items: List<BoardLine?>?,
+    val customerName: String?,
+    val fulfillmentType: String?,
+    val acceptedAt: OffsetDateTime?,
+    val readyAt: OffsetDateTime?,
+    val totalAmount: Int?,
 )
 
 private data class BoardLine(val menuName: String?, val options: List<String?>?, val quantity: Int?)
@@ -32,11 +39,35 @@ private data class BoardLine(val menuName: String?, val options: List<String?>?,
 /** MS-21 응답 */
 private data class HistoryResponse(val orders: List<HistoryItem?>?)
 
+/** [items] 아래의 항목은 새 서버에만 있다(B7). */
 private data class HistoryItem(
     val orderId: Long?,
+    val pickupNo: Int?,
     val status: String?,
     val totalAmount: Int?,
+    val placedAt: OffsetDateTime?,
     val completedAt: OffsetDateTime?,
+    val items: List<HistoryLine?>?,
+    val customerName: String?,
+    val fulfillmentType: String?,
+    val acceptedAt: OffsetDateTime?,
+    val readyAt: OffsetDateTime?,
+    val processedAt: OffsetDateTime?,
+    val refundedAt: OffsetDateTime?,
+    val rejectReason: String?,
+)
+
+private data class HistoryLine(
+    val menuName: String?,
+    val options: List<String?>?,
+    val unitPrice: Int?,
+    val quantity: Int?,
+)
+
+/** MS(직원 주문 상세) 응답에서 쓰는 것(B8) */
+private data class DetailResponse(
+    /** SUCCEEDED · REQUESTED · FAILED */
+    val refundStatus: String?,
 )
 
 /** MS-22 · 23 · 24 · 25 · 26 응답. 요청마다 해당하는 항목만 온다. */
@@ -58,16 +89,48 @@ private fun rejectBody(reason: RejectReason): Map<String, String> = when (reason
     RejectReason.STORE_ISSUE -> mapOf("reasonCode" to "OTHER", "reasonDetail" to "가게 사정")
 }
 
+/** 내역의 끝난 상태. 진행 중이거나 모르는 값이면 null */
+private fun endedStatus(status: String?): OrderStatus? = when (status) {
+    "COMPLETED" -> OrderStatus.COMPLETED
+    "CANCELED" -> OrderStatus.CUSTOMER_CANCELED
+    "REJECTED" -> OrderStatus.REJECTED
+    "AUTO_CANCELED" -> OrderStatus.AUTO_CANCELED
+    "UNCLAIMED" -> OrderStatus.NO_SHOW
+    "REFUNDED" -> OrderStatus.REFUNDED
+    // 앱에는 부분 환불이 없다(관리자 웹에서만). 픽업까지 끝난 주문으로 보여준다.
+    "PARTIALLY_REFUNDED" -> OrderStatus.COMPLETED
+    else -> null
+}
+
+private val ACTIVE_STATUSES = setOf("REQUESTED", "ACCEPTED", "MAKING", "READY")
+
+/** 결제 금액을 돌려줘야 하는 끝 */
+private val REFUNDING_STATUSES =
+    setOf(OrderStatus.CUSTOMER_CANCELED, OrderStatus.REJECTED, OrderStatus.AUTO_CANCELED)
+
+private fun rejectReason(code: String?): RejectReason? = when (code) {
+    "SOLD_OUT", "INGREDIENT_SHORTAGE" -> RejectReason.OUT_OF_STOCK
+    "STORE_BUSY" -> RejectReason.OVERLOAD
+    "STORE_CLOSING" -> RejectReason.CLOSING_SOON
+    "OTHER" -> RejectReason.STORE_ISSUE
+    else -> null
+}
+
+private fun pickupMethod(type: String?): PickupMethod? = when (type) {
+    "DINE_IN" -> PickupMethod.DINE_IN
+    "TAKEOUT" -> PickupMethod.TAKEOUT
+    else -> null
+}
+
 /** 서버의 영업일 기준 */
 private val BUSINESS_ZONE = ZoneOffset.ofHours(9)
 
 /**
- * 서버의 주문(MS-20 · MS-21)을 [refresh]할 때마다 받아 오고, 수락 · 거절 · 조리 완료 · 픽업 완료(MS-22 ~ MS-26)를
- * 보낸다. 미수령 · 환불은 아직 보내지 않는다.
+ * 서버의 주문(MS-20 · MS-21)을 [refresh] · [refreshHistory]로 받아 오고, 수락 · 거절 · 조리 완료 · 픽업 완료
+ * (MS-22 ~ MS-26)를 보낸다. 미수령 · 환불은 아직 보내지 않는다.
  *
- * 서버가 아직 주지 않는 값은 비워 둔다: 고객 이름(B1), 수령 방법(B2), 줄 단가(B8). 진행 중 목록에는 금액이 없어
- * (B6) 필요할 때 [loadAmount]로 내역에서 받는다.
- * 수락 · 조리 완료 시각은 목록에 없어(B6) 이 앱에서 처리한 주문만 응답의 값으로 채운다. 시각은 서버 시각과의 차이를 더해 태블릿 시계 기준으로 바꾼다(F8).
+ * 고객 이름 · 수령 방법 · 처리 시각 · 금액 · 내역의 메뉴(B1 · B2 · B6 · B7)는 새 서버만 준다. 없으면 비워 두고,
+ * 금액은 [loadAmount]로 내역에서 받는다. 시각은 서버 시각과의 차이를 더해 태블릿 시계 기준으로 바꾼다(F8).
  *
  * 메인 스레드에서만 부른다.
  *
@@ -140,25 +203,48 @@ class ServerOrderRepository(
             "READY" -> OrderStatus.READY
             else -> return null
         }
-        // 접수 시각은 처음 받은 값을 지켜 남은 시간이 통신 지연만큼 흔들리지 않게 한다.
-        val createdAt = known?.createdAt
-            ?: placedAt?.let { it.toInstant().toEpochMilli() + offset }
-            ?: clock()
+        // 시각은 처음 받은 값을 지켜 남은 시간이 통신 지연만큼 흔들리지 않게 한다.
+        val createdAt = known?.createdAt ?: placedAt?.local(offset) ?: clock()
         return Order(
             orderNo = number,
             pickupNo = pickupNo ?: 0,
-            pickupMethod = null,
-            customerNickname = "",
+            pickupMethod = pickupMethod(fulfillmentType) ?: known?.pickupMethod,
+            customerNickname = customerName ?: known?.customerNickname.orEmpty(),
             lines = items.orEmpty().filterNotNull().map {
                 OrderLine(it.menuName.orEmpty(), price = 0, qty = it.quantity ?: 1, options = it.options.orEmpty().filterNotNull())
             },
-            totalPrice = known?.totalPrice ?: 0,
+            totalPrice = totalAmount ?: known?.totalPrice ?: 0,
             status = appStatus,
-            acceptedAt = known?.acceptedAt,
-            readyAt = known?.readyAt,
+            acceptedAt = known?.acceptedAt ?: acceptedAt?.local(offset),
+            readyAt = known?.readyAt ?: readyAt?.local(offset),
             createdAt = createdAt,
             updatedAt = known?.takeIf { it.status == appStatus }?.updatedAt ?: clock(),
         )
+    }
+
+    private fun OffsetDateTime.local(offset: Long): Long = toInstant().toEpochMilli() + offset
+
+    /** 오늘 끝난 주문을 내역에서 받아 채운다. 보드에 있는 주문은 [refresh]가 다룬다. */
+    override suspend fun refreshHistory(): Boolean {
+        val id = loadedStore ?: return false
+        if (id != storeId()) return false
+        val appliedBefore = applied
+        val today = Instant.ofEpochMilli(clock() - offset).atOffset(BUSINESS_ZONE).toLocalDate()
+        val items = history(id, today) ?: return false
+        if (id != loadedStore || appliedBefore != applied) return false
+
+        val known = state.value.associateBy { it.orderNo }
+        val ended = items.mapNotNull { (orderNo, item) ->
+            val order = known[orderNo]
+            when {
+                order?.status?.isOnBoard == true -> null
+                // 옛 서버는 메뉴를 주지 않아, 앱이 본 적 없는 주문은 보여줄 수 없다.
+                order == null && item.items == null -> null
+                else -> item.toEnded(orderNo, order)
+            }
+        }.associateBy { it.orderNo }
+        state.value = state.value.map { ended[it.orderNo] ?: it } + ended.values.filter { it.orderNo !in known }
+        return true
     }
 
     /**
@@ -169,7 +255,12 @@ class ServerOrderRepository(
         gone.groupBy { businessDate(it, offset) }
             .flatMap { (date, orders) ->
                 val history = history(id, date) ?: return@flatMap orders
-                orders.mapNotNull { order -> history[order.orderNo]?.let { order.endedAs(it, offset) } }
+                orders.mapNotNull { order ->
+                    history[order.orderNo]?.let { item ->
+                        // 두 목록 사이에 바뀌는 중이면 그대로 둔다.
+                        if (item.status in ACTIVE_STATUSES) order else item.toEnded(order.orderNo, order)
+                    }
+                }
             }
 
     private fun businessDate(order: Order, offset: Long): LocalDate =
@@ -193,26 +284,56 @@ class ServerOrderRepository(
         state.value = state.value.map { if (it.orderNo == orderNo) it.copy(totalPrice = amount) else it }
     }
 
-    private fun Order.endedAs(item: HistoryItem, offset: Long): Order? {
-        val end = when (item.status) {
-            // 지금 서버에서 CANCELED는 고객 취소뿐이다(B3 · B9가 생기면 나눠야 한다).
-            "CANCELED" -> OrderStatus.CUSTOMER_CANCELED
-            "COMPLETED" -> OrderStatus.COMPLETED
-            "REJECTED" -> OrderStatus.REJECTED
-            // 두 목록 사이에 바뀌는 중이면 그대로 둔다.
-            "REQUESTED", "ACCEPTED", "MAKING", "READY" -> return this
-            else -> return null
-        }
-        val closedAt = item.completedAt?.let { it.toInstant().toEpochMilli() + offset } ?: clock()
-        return copy(
+    /** 끝난 주문. [known]은 앱이 알고 있던 모습이며 서버가 주지 않는 값을 여기서 채운다. */
+    private fun HistoryItem.toEnded(orderNo: String, known: Order?): Order? {
+        val end = endedStatus(status) ?: return null
+        val same = known?.takeIf { it.status == end }
+        val closedAt = (processedAt ?: completedAt)?.local(offset) ?: known?.closedAt ?: clock()
+        return Order(
+            orderNo = orderNo,
+            pickupNo = pickupNo ?: known?.pickupNo ?: 0,
+            pickupMethod = pickupMethod(fulfillmentType) ?: known?.pickupMethod,
+            customerNickname = customerName ?: known?.customerNickname.orEmpty(),
+            lines = items?.filterNotNull()?.map {
+                OrderLine(
+                    it.menuName.orEmpty(),
+                    price = it.unitPrice ?: 0,
+                    qty = it.quantity ?: 1,
+                    options = it.options.orEmpty().filterNotNull(),
+                )
+            } ?: known?.lines.orEmpty(),
+            totalPrice = totalAmount ?: known?.totalPrice ?: 0,
             status = end,
-            totalPrice = item.totalAmount ?: totalPrice,
-            updatedAt = clock(),
-            closedAt = closedAt,
-            closedAs = end,
-            // 내역에는 환불 상태가 없다.
-            refundPending = end != OrderStatus.COMPLETED,
+            rejectReason = rejectReason(rejectReason) ?: known?.rejectReason,
+            createdAt = known?.createdAt ?: placedAt?.local(offset) ?: clock(),
+            updatedAt = same?.updatedAt ?: clock(),
+            acceptedAt = known?.acceptedAt ?: acceptedAt?.local(offset),
+            readyAt = known?.readyAt ?: readyAt?.local(offset),
+            closedAt = same?.closedAt ?: closedAt,
+            closedAs = if (end == OrderStatus.REFUNDED) {
+                known?.closedAs ?: if (completedAt != null) OrderStatus.COMPLETED else OrderStatus.NO_SHOW
+            } else {
+                end
+            },
+            refundedAt = known?.refundedAt ?: refundedAt?.local(offset),
+            // 목록과 내역에는 환불 상태가 없다. 확인하기 전에는 끝났다고 말하지 않는다.
+            refundPending = end in REFUNDING_STATUSES && (same?.refundPending ?: true),
         )
+    }
+
+    /** 환불이 끝났는지 상세에서 확인한다(B8). 옛 서버에는 상세가 없다. */
+    override suspend fun loadDetail(orderNo: String) {
+        val store = loadedStore ?: return
+        val id = orderNo.toLongOrNull() ?: return
+        val status = api.send<DetailResponse>(
+            method = HttpMethod.GET,
+            path = "/api/v1/staff/orders/$id",
+            type = DetailResponse::class.java,
+        ).getOrNull()?.data?.refundStatus ?: return
+        if (store != loadedStore) return
+        state.value = state.value.map {
+            if (it.orderNo == orderNo) it.copy(refundPending = status != "SUCCEEDED") else it
+        }
     }
 
     // ---- 처리 ----------------------------------------------------------------------------
@@ -234,9 +355,15 @@ class ServerOrderRepository(
             return ActionResult.Done
         }
         val rejected = error as? ApiException.Rejected
-        if (rejected?.currentStatus() == "CANCELED") {
-            applyCanceled(orderNo)
-            return ActionResult.CanceledByCustomer
+        when (rejected?.currentStatus()) {
+            "CANCELED" -> {
+                applyCanceled(orderNo, OrderStatus.CUSTOMER_CANCELED)
+                return ActionResult.CanceledByCustomer
+            }
+            "AUTO_CANCELED" -> {
+                applyCanceled(orderNo, OrderStatus.AUTO_CANCELED)
+                return ActionResult.AutoCanceled
+            }
         }
         // 요청 과다 · 동시 수정은 서버 문구가 할 일을 알려준다(F10).
         val told = rejected?.takeIf { it.code == ApiCode.TOO_MANY_REQUESTS || it.code == ApiCode.CONFLICT }
@@ -303,13 +430,8 @@ class ServerOrderRepository(
         }
     }
 
-    private fun applyCanceled(orderNo: String) = change(orderNo) {
-        it.copy(
-            status = OrderStatus.CUSTOMER_CANCELED,
-            closedAt = clock(),
-            closedAs = OrderStatus.CUSTOMER_CANCELED,
-            refundPending = true,
-        )
+    private fun applyCanceled(orderNo: String, status: OrderStatus) = change(orderNo) {
+        it.copy(status = status, closedAt = clock(), closedAs = status, refundPending = true)
     }
 
     private fun change(orderNo: String, change: (Order) -> Order) {

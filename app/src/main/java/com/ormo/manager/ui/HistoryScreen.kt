@@ -63,7 +63,8 @@ private val NumberColumnWidth = 160.dp
 private val NumberColumnWidthNarrow = 140.dp
 private val OrderedAtColumnWidth = 120.dp
 private val StatusColumnWidth = 140.dp
-private val StatusColumnWidthNarrow = 120.dp
+// Figma는 120이지만 "미수령 폐기" 배지가 잘려 넓혔다(Figma 배지는 아직 "미수령").
+private val StatusColumnWidthNarrow = 132.dp
 private val ProcessedColumnWidth = 200.dp
 /** 아이콘 · 제목 · 설명이 있는 빈 상태의 높이 */
 private val EMPTY_RESULT_HEIGHT = 208.dp
@@ -465,7 +466,14 @@ private fun StatusCallout(order: Order) {
         }
         OrderStatus.AUTO_CANCELED -> Callout(
             stringResource(R.string.status_auto_canceled),
-            stringResource(R.string.callout_auto_canceled, time),
+            stringResource(
+                if (order.refundPending) {
+                    R.string.callout_auto_canceled_refunding
+                } else {
+                    R.string.callout_auto_canceled
+                },
+                time,
+            ),
             BadgeTone.DANGER,
         )
         OrderStatus.CUSTOMER_CANCELED -> Callout(

@@ -462,7 +462,10 @@ fun ManagerScreen(
                             HistoryScreen(
                                 orders = state.history,
                                 selectedOrderNo = selectedOrderNo,
-                                onSelect = { selectedOrderNo = it },
+                                onSelect = {
+                                    selectedOrderNo = it
+                                    it?.let(viewModel::onHistorySelected)
+                                },
                                 onRefund = viewModel::onRefundClick,
                                 offline = state.offline,
                                 bottomInset = persistentSnackHeight,

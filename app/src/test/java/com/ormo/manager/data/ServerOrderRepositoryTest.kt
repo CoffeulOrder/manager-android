@@ -1,6 +1,7 @@
 package com.ormo.manager.data
 
 import com.ormo.manager.domain.OrderStatus
+import com.ormo.manager.domain.PickupMethod
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.network.ApiClient
 import kotlinx.coroutines.async
@@ -376,6 +377,141 @@ class ServerOrderRepositoryTest {
 
         assertTrue(late.await())
         assertEquals(OrderStatus.ACCEPTED, statusOf("1"))
+    }
+
+    // ---- 새 서버의 항목과 오늘 내역 ----
+
+    @Test
+    fun board_readsTheNewFields() {
+        board(
+            """{"orderId":1,"pickupNo":7,"status":"READY","placedAt":"2026-11-29T11:50:00+09:00",
+               "items":[{"menuName":"아메리카노","options":[],"quantity":1}],"customerName":"민준",
+               "fulfillmentType":"TAKEOUT","acceptedAt":"2026-11-29T11:51:00+09:00",
+               "readyAt":"2026-11-29T11:55:00+09:00","totalAmount":4500}""",
+        )
+
+        refresh()
+
+        val order = repository.get("1")!!
+        assertEquals("민준", order.customerNickname)
+        assertEquals(PickupMethod.TAKEOUT, order.pickupMethod)
+        assertEquals(millis("2026-11-29T11:53:00+09:00"), order.acceptedAt)
+        assertEquals(millis("2026-11-29T11:57:00+09:00"), order.readyAt)
+        assertEquals(4500, order.totalPrice)
+    }
+
+    private fun ended(id: Int, status: String, extra: String = "") =
+        """{"orderId":$id,"pickupNo":$id,"status":"$status","totalAmount":9000,
+           "placedAt":"2026-11-29T11:00:00+09:00","processedAt":"2026-11-29T11:30:00+09:00",
+           "customerName":"하린","fulfillmentType":"DINE_IN",
+           "items":[{"menuName":"카페라떼","options":["ICE"],"unitPrice":4500,"quantity":2,"lineAmount":9000}]$extra}"""
+
+    private fun refreshHistory() = runBlocking { repository.refreshHistory() }
+
+    @Test
+    fun history_addsTodaysEndedOrders() {
+        // 앱처럼 보드를 먼저 받아 서버와의 시각 차이를 안다.
+        board()
+        refresh()
+        server.takeRequest()
+        history(
+            ended(1, "COMPLETED", ""","completedAt":"2026-11-29T11:30:00+09:00""""),
+            ended(2, "CANCELED"),
+            ended(3, "REJECTED", ""","rejectReason":"INGREDIENT_SHORTAGE""""),
+            ended(4, "AUTO_CANCELED"),
+            ended(5, "UNCLAIMED"),
+            ended(6, "REFUNDED", ""","refundedAt":"2026-11-29T11:40:00+09:00""""),
+            ended(7, "PARTIALLY_REFUNDED"),
+            ended(8, "MAKING"),
+            ended(9, "EXPIRED"),
+        )
+
+        assertTrue(refreshHistory())
+
+        assertEquals("/api/v1/staff/stores/3/orders?date=2026-11-29", server.takeRequest().path)
+        assertEquals(
+            listOf(
+                OrderStatus.COMPLETED,
+                OrderStatus.CUSTOMER_CANCELED,
+                OrderStatus.REJECTED,
+                OrderStatus.AUTO_CANCELED,
+                OrderStatus.NO_SHOW,
+                OrderStatus.REFUNDED,
+                OrderStatus.COMPLETED,
+            ),
+            (1..7).map { statusOf("$it") },
+        )
+        assertNull(repository.get("8"))
+        assertNull(repository.get("9"))
+        val rejected = repository.get("3")!!
+        assertEquals(RejectReason.OUT_OF_STOCK, rejected.rejectReason)
+        assertEquals("하린", rejected.customerNickname)
+        assertEquals(PickupMethod.DINE_IN, rejected.pickupMethod)
+        assertEquals(4500, rejected.lines.single().price)
+        assertEquals(millis("2026-11-29T11:32:00+09:00"), rejected.closedAt)
+        assertEquals(
+            listOf(false, true, true, true, false),
+            (1..5).map { repository.get("$it")!!.refundPending },
+        )
+        assertEquals(millis("2026-11-29T11:42:00+09:00"), repository.get("6")!!.refundedAt)
+    }
+
+    @Test
+    fun history_fromAnOldServer_addsNothingNew_andLeavesTheBoardAlone() {
+        board(item(1, "REQUESTED"))
+        refresh()
+        history(
+            """{"orderId":1,"status":"CANCELED","totalAmount":9000}""",
+            """{"orderId":2,"status":"COMPLETED","totalAmount":4500}""",
+        )
+
+        assertTrue(refreshHistory())
+
+        assertEquals("보드의 주문은 refresh가 다룬다", OrderStatus.REQUESTED, statusOf("1"))
+        assertNull(repository.get("2"))
+    }
+
+    @Test
+    fun history_failure_keepsWhatWeHave() {
+        history(ended(1, "COMPLETED"))
+        refreshHistory()
+        respond("null", status = 500, code = "C006")
+
+        assertFalse(refreshHistory())
+
+        assertEquals(OrderStatus.COMPLETED, statusOf("1"))
+    }
+
+    @Test
+    fun detail_confirmsTheRefund_andItStaysConfirmed() = runBlocking {
+        history(ended(1, "REJECTED"))
+        repository.refreshHistory()
+        server.takeRequest()
+        respond("""{"refundStatus":"SUCCEEDED"}""")
+
+        repository.loadDetail("1")
+
+        assertEquals("/api/v1/staff/orders/1", server.takeRequest().path)
+        assertFalse(repository.get("1")!!.refundPending)
+        history(ended(1, "REJECTED"))
+        repository.refreshHistory()
+        assertFalse(repository.get("1")!!.refundPending)
+
+        respond("null", status = 404, code = "OD005")
+        repository.loadDetail("1")
+        assertFalse(repository.get("1")!!.refundPending)
+    }
+
+    @Test
+    fun autoCanceledOnTheServer_isReported() {
+        board(item(1, "REQUESTED"))
+        refresh()
+        invalid("AUTO_CANCELED")
+
+        assertEquals(ActionResult.AutoCanceled, send("1", OrderAction.Accept))
+
+        assertEquals(OrderStatus.AUTO_CANCELED, statusOf("1"))
+        assertTrue(repository.get("1")!!.refundPending)
     }
 
     @Test

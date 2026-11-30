@@ -63,11 +63,11 @@ object MockOrders {
 
     /** 접수 대기 2 · 제조중 2 · 픽업 대기 2, 나머지는 오늘 내역 */
     fun initialOrders(now: Long): List<Order> = listOf(
-        // 접수 대기: 자동 취소까지 6:40 / 9:48
+        // 접수 대기: 자동 취소까지 3:40 / 4:48
         order(
             now, 30, DINE_IN, "민준",
             listOf(latte("HOT", "오리지널 원두"), vanilla("ICE", "1샷 추가")),
-            OrderStatus.REQUESTED, createdAgo = 200 * SECOND,
+            OrderStatus.REQUESTED, createdAgo = 80 * SECOND,
         ),
         order(
             now, 31, TAKEOUT, "가을",
@@ -118,7 +118,7 @@ object MockOrders {
         order(
             now, 22, TAKEOUT, "서준",
             listOf(vanilla("ICE", "1샷 추가")),
-            OrderStatus.AUTO_CANCELED, createdAgo = 69 * MINUTE, closedAgo = 59 * MINUTE,
+            OrderStatus.AUTO_CANCELED, createdAgo = 69 * MINUTE, closedAgo = 64 * MINUTE,
         ),
         order(
             now, 21, DINE_IN, "유나",
