@@ -5,8 +5,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
-/** 서버 점검·장애. [until]은 끝나는 시각을 알 때만 있다. */
-data class Maintenance(val until: Long? = null)
+/**
+ * 서버 점검·장애. [until]은 끝나는 시각을 알 때만, [message]는 서버가 안내 문구를 줄 때만 있다.
+ */
+data class Maintenance(val until: Long? = null, val message: String? = null)
 
 /** 새 버전. [required]면 미룰 수 없다. [url]은 받는 곳(서버가 알려준다). */
 data class AppUpdate(val required: Boolean, val url: String? = null)
@@ -27,7 +29,9 @@ interface ServiceStatusSource {
     fun clearSessionExpired()
 }
 
-/** 서버 연동 전: 아무 일도 없는 상태. 개발 빌드의 화면 확인 버튼이 [update]로 바꾼다. */
+/**
+ * 상태를 앱 메모리에 든다. 서버를 쓰면 [ServerAppStatus]가, 개발 빌드의 화면 확인 버튼은 직접 [update]로 바꾼다.
+ */
 class InMemoryServiceStatusSource : ServiceStatusSource {
 
     private val state = MutableStateFlow(ServiceStatus())

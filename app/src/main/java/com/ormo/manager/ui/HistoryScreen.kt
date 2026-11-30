@@ -501,7 +501,7 @@ private fun StatusCallout(order: Order) {
         OrderStatus.REFUNDED -> Callout(
             stringResource(R.string.status_refunded),
             stringResource(
-                R.string.callout_refunded,
+                if (order.refundPending) R.string.callout_refund_processing else R.string.callout_refunded,
                 formatClock(order.refundedAt ?: order.updatedAt),
                 formatWon(order.totalPrice),
             ),
@@ -556,7 +556,7 @@ private fun ProcessLog(order: Order) {
             }
             LogRow(label, closedAt, problem)
         }
-        order.refundedAt?.let { LogRow(R.string.log_refunded, it) }
+        order.refundedAt?.let { LogRow(if (order.refundPending) R.string.log_refund_requested else R.string.log_refunded, it) }
     }
 }
 

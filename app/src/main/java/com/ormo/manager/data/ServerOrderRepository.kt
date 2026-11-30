@@ -4,6 +4,7 @@ import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderLine
 import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.domain.PickupMethod
+import com.ormo.manager.domain.RefundReason
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.network.ApiClient
 import com.ormo.manager.network.ApiCode
@@ -70,12 +71,37 @@ private data class DetailResponse(
     val refundStatus: String?,
 )
 
+/** 직원 환불 조회 응답(B4) */
+private data class RefundSummaryResponse(
+    val refundedAmount: Int?,
+    val pendingAmount: Int?,
+    val remainingAmount: Int?,
+    val canRefund: Boolean?,
+    val hasFailedRefund: Boolean?,
+    val refundableUntil: OffsetDateTime?,
+)
+
+/** 직원 환불 요청 응답 */
+private data class RefundResponse(
+    /** SUCCEEDED · REQUESTED · FAILED */
+    val refundStatus: String?,
+    val summary: RefundSummaryResponse?,
+)
+
+/** 서버는 사유를 문장으로 받는다. "기타"는 적은 메모가 사유다. */
+private fun refundReasonText(reason: RefundReason, memo: String): String = when (reason) {
+    RefundReason.WRONG_DRINK -> "음료가 잘못 나왔어요"
+    RefundReason.HYGIENE -> "위생 문제가 있어요"
+    RefundReason.OTHER -> memo
+}
+
 /** MS-22 · 23 · 24 · 25 · 26 응답. 요청마다 해당하는 항목만 온다. */
 private data class ActionResponse(
     val acceptedAt: OffsetDateTime?,
     val readyAt: OffsetDateTime?,
     val completedAt: OffsetDateTime?,
     val rejectedAt: OffsetDateTime?,
+    val unclaimedAt: OffsetDateTime?,
     /** SUCCEEDED · REQUESTED · FAILED */
     val refundStatus: String?,
     val refundAmount: Int?,
@@ -127,7 +153,7 @@ private val BUSINESS_ZONE = ZoneOffset.ofHours(9)
 
 /**
  * 서버의 주문(MS-20 · MS-21)을 [refresh] · [refreshHistory]로 받아 오고, 수락 · 거절 · 조리 완료 · 픽업 완료
- * (MS-22 ~ MS-26)를 보낸다. 미수령 · 환불은 아직 보내지 않는다.
+ * (MS-22 ~ MS-26)와 미수령 정리 · 환불(B4 · B5, 새 서버만)을 보낸다.
  *
  * 고객 이름 · 수령 방법 · 처리 시각 · 금액 · 내역의 메뉴(B1 · B2 · B6 · B7)는 새 서버만 준다. 없으면 비워 두고,
  * 금액은 [loadAmount]로 내역에서 받는다. 시각은 서버 시각과의 차이를 더해 태블릿 시계 기준으로 바꾼다(F8).
@@ -287,6 +313,12 @@ class ServerOrderRepository(
     /** 끝난 주문. [known]은 앱이 알고 있던 모습이며 서버가 주지 않는 값을 여기서 채운다. */
     private fun HistoryItem.toEnded(orderNo: String, known: Order?): Order? {
         val end = endedStatus(status) ?: return null
+        // 환불을 요청해 둔 주문은 서버에서 끝나기 전까지 원래 상태로 온다.
+        if (known?.status == OrderStatus.REFUNDED && known.refundPending &&
+            (end == OrderStatus.COMPLETED || end == OrderStatus.NO_SHOW)
+        ) {
+            return known
+        }
         val same = known?.takeIf { it.status == end }
         val closedAt = (processedAt ?: completedAt)?.local(offset) ?: known?.closedAt ?: clock()
         return Order(
@@ -332,8 +364,91 @@ class ServerOrderRepository(
         ).getOrNull()?.data?.refundStatus ?: return
         if (store != loadedStore) return
         state.value = state.value.map {
-            if (it.orderNo == orderNo) it.copy(refundPending = status != "SUCCEEDED") else it
+            when {
+                it.orderNo != orderNo -> it
+                // 요청해 둔 환불이 실패했으면 환불하기 전의 모습으로 돌린다.
+                it.status == OrderStatus.REFUNDED && status == "FAILED" -> it.copy(
+                    status = it.closedAs ?: OrderStatus.COMPLETED,
+                    refundPending = false,
+                    refundedAt = null,
+                )
+                else -> it.copy(refundPending = status != "SUCCEEDED")
+            }
         }
+    }
+
+    // ---- 환불 ----------------------------------------------------------------------------
+
+    override suspend fun checkRefund(orderNo: String): RefundCheck {
+        val store = loadedStore
+        val id = orderNo.toLongOrNull() ?: return RefundCheck.Failed()
+        val result = api.send<RefundSummaryResponse>(
+            method = HttpMethod.GET,
+            path = "/api/v1/staff/orders/$id/refund",
+            type = RefundSummaryResponse::class.java,
+        )
+        if (store != loadedStore) return RefundCheck.Failed()
+        val summary = result.getOrNull()?.data
+            ?: return RefundCheck.Failed(toldByServer(result.exceptionOrNull() as? ApiException.Rejected))
+        val remaining = summary.remainingAmount ?: 0
+        val deadlinePassed = summary.refundableUntil?.let { it.local(offset) < clock() } == true
+        val why = when {
+            summary.canRefund == true && remaining > 0 -> return RefundCheck.Allowed(remaining)
+            summary.hasFailedRefund == true -> RefundBlock.NEEDS_ATTENTION
+            (summary.pendingAmount ?: 0) > 0 -> RefundBlock.PROCESSING
+            remaining == 0 && (summary.refundedAmount ?: 0) > 0 -> RefundBlock.ALREADY_REFUNDED
+            deadlinePassed -> RefundBlock.EXPIRED
+            else -> RefundBlock.UNAVAILABLE
+        }
+        if (why == RefundBlock.PROCESSING) applyRefund(orderNo, pending = true)
+        if (why == RefundBlock.ALREADY_REFUNDED) applyRefund(orderNo, pending = false)
+        return RefundCheck.Blocked(why)
+    }
+
+    override suspend fun refund(orderNo: String, request: RefundRequest): RefundResult {
+        val store = loadedStore
+        val id = orderNo.toLongOrNull() ?: return RefundResult.Failed(retryable = false)
+        val memo = request.memo.trim()
+        val result = api.send<RefundResponse>(
+            method = HttpMethod.POST,
+            path = "/api/v1/staff/orders/$id/refund",
+            type = RefundResponse::class.java,
+            body = buildMap {
+                put("amount", request.amount)
+                put("reason", refundReasonText(request.reason, memo))
+                if (memo.isNotEmpty()) put("customerMemo", memo)
+            },
+            headers = mapOf("Idempotency-Key" to request.key),
+        )
+        // 답이 늦어 다른 매장으로 다시 로그인했으면 반영하지 않는다.
+        if (store != loadedStore) return RefundResult.Failed(retryable = false)
+        val response = result.getOrNull()?.data ?: return refundFailure(result.exceptionOrNull())
+        return when (response.refundStatus) {
+            "SUCCEEDED" -> {
+                // 남은 금액이 없고 대기 중인 것도 없어야 "환불"이다.
+                val summary = response.summary
+                if (summary?.remainingAmount == 0 && summary.pendingAmount == 0) applyRefund(orderNo, pending = false)
+                RefundResult.Succeeded
+            }
+            "FAILED" -> RefundResult.NeedsAttention
+            else -> {
+                applyRefund(orderNo, pending = true)
+                RefundResult.Processing
+            }
+        }
+    }
+
+    private fun refundFailure(error: Throwable?): RefundResult.Failed {
+        val rejected = error as? ApiException.Rejected
+        // 환불 규칙(PY…)과 상태 때문에 거절된 것은 다시 보내도 같다. 서버 문구가 이유를 알려준다.
+        val final = rejected != null &&
+            (rejected.code.startsWith("PY") || rejected.code == ApiCode.INVALID_TRANSITION)
+        if (final) return RefundResult.Failed(rejected.serverMessage.takeIf { it.isNotBlank() }, retryable = false)
+        return RefundResult.Failed(toldByServer(rejected))
+    }
+
+    private fun applyRefund(orderNo: String, pending: Boolean) = change(orderNo) {
+        it.copy(status = OrderStatus.REFUNDED, refundPending = pending, refundedAt = it.refundedAt ?: clock())
     }
 
     // ---- 처리 ----------------------------------------------------------------------------
@@ -346,6 +461,7 @@ class ServerOrderRepository(
             OrderAction.Ready -> ready(id)
             OrderAction.Complete -> post(id, "complete")
             is OrderAction.Reject -> post(id, "reject", rejectBody(action.reason))
+            OrderAction.Cleanup -> post(id, "cleanup")
         }
         val error = result.exceptionOrNull()
         // 묻는 동안 다른 매장으로 다시 로그인했으면 반영하지 않는다.
@@ -365,10 +481,14 @@ class ServerOrderRepository(
                 return ActionResult.AutoCanceled
             }
         }
-        // 요청 과다 · 동시 수정은 서버 문구가 할 일을 알려준다(F10).
-        val told = rejected?.takeIf { it.code == ApiCode.TOO_MANY_REQUESTS || it.code == ApiCode.CONFLICT }
-        return ActionResult.Failed(told?.serverMessage?.takeIf { it.isNotBlank() })
+        return ActionResult.Failed(toldByServer(rejected))
     }
+
+    /** 요청 과다 · 동시 수정은 서버 문구가 할 일을 알려준다(F10). */
+    private fun toldByServer(rejected: ApiException.Rejected?): String? = rejected
+        ?.takeIf { it.code == ApiCode.TOO_MANY_REQUESTS || it.code == ApiCode.CONFLICT }
+        ?.serverMessage
+        ?.takeIf { it.isNotBlank() }
 
     /** 화면의 [수락]은 수락과 제조 시작이다(F1). */
     private suspend fun accept(id: Long): Result<ActionResponse?> {
@@ -426,6 +546,10 @@ class ServerOrderRepository(
                     closedAs = OrderStatus.REJECTED,
                     refundPending = response?.refundStatus != "SUCCEEDED",
                 )
+                OrderAction.Cleanup -> {
+                    val at = local(response?.unclaimedAt)
+                    order.copy(status = OrderStatus.NO_SHOW, closedAt = at, closedAs = OrderStatus.NO_SHOW)
+                }
             }
         }
     }

@@ -2,6 +2,7 @@ package com.ormo.manager.data
 
 import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.domain.PickupMethod
+import com.ormo.manager.domain.RefundReason
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.network.ApiClient
 import kotlinx.coroutines.async
@@ -512,6 +513,160 @@ class ServerOrderRepositoryTest {
 
         assertEquals(OrderStatus.AUTO_CANCELED, statusOf("1"))
         assertTrue(repository.get("1")!!.refundPending)
+    }
+
+    // ---- 미수령 정리 · 환불 ----
+
+    @Test
+    fun cleanup_marksUnclaimed() {
+        board(item(1, "READY"))
+        refresh()
+        done("""{"orderId":1,"status":"UNCLAIMED","unclaimedAt":"2026-11-29T11:59:00+09:00"}""")
+
+        assertEquals(ActionResult.Done, send("1", OrderAction.Cleanup))
+
+        assertEquals(listOf("1/cleanup"), sentPaths())
+        assertEquals(OrderStatus.NO_SHOW, statusOf("1"))
+        assertEquals(millis("2026-11-29T12:01:00+09:00"), repository.get("1")!!.closedAt)
+    }
+
+    private fun summary(
+        canRefund: Boolean = false,
+        remaining: Int = 9000,
+        refunded: Int = 0,
+        pending: Int = 0,
+        failed: Boolean = false,
+        until: String = "2026-12-02T11:00:00+09:00",
+    ) = """{"orderId":1,"canRefund":$canRefund,"totalAmount":9000,"remainingAmount":$remaining,
+           "refundedAmount":$refunded,"pendingAmount":$pending,"hasFailedRefund":$failed,"refundableUntil":"$until"}"""
+
+    /** 오늘 내역에 픽업 완료 주문 "1"이 있는 상태 */
+    private fun completedOrder() {
+        history(ended(1, "COMPLETED"))
+        refreshHistory()
+        server.takeRequest()
+    }
+
+    private fun check() = runBlocking { repository.checkRefund("1") }
+
+    @Test
+    fun refundCheck_saysHowMuchOrWhyNot() {
+        completedOrder()
+        respond(summary(canRefund = true, remaining = 4000, refunded = 5000))
+        assertEquals(RefundCheck.Allowed(4000), check())
+        assertEquals("/api/v1/staff/orders/1/refund", server.takeRequest().path)
+
+        respond(summary(failed = true))
+        assertEquals(RefundCheck.Blocked(RefundBlock.NEEDS_ATTENTION), check())
+        respond(summary(until = "2026-11-29T11:00:00+09:00"))
+        assertEquals(RefundCheck.Blocked(RefundBlock.EXPIRED), check())
+        respond(summary())
+        assertEquals(RefundCheck.Blocked(RefundBlock.UNAVAILABLE), check())
+        assertEquals(OrderStatus.COMPLETED, statusOf("1"))
+        respond("null", status = 404, code = "C004")
+        assertEquals(RefundCheck.Failed(null), check())
+
+        respond(summary(pending = 9000, remaining = 0))
+        assertEquals(RefundCheck.Blocked(RefundBlock.PROCESSING), check())
+        assertEquals(OrderStatus.REFUNDED, statusOf("1"))
+        assertTrue(repository.get("1")!!.refundPending)
+        respond(summary(refunded = 9000, remaining = 0))
+        assertEquals(RefundCheck.Blocked(RefundBlock.ALREADY_REFUNDED), check())
+        assertFalse(repository.get("1")!!.refundPending)
+    }
+
+    private val request = RefundRequest(9000, RefundReason.HYGIENE, "  죄송합니다  ", "key-1")
+
+    private fun refund(request: RefundRequest = this.request) = runBlocking { repository.refund("1", request) }
+
+    private fun refundAnswer(status: String, http: Int = 200, remaining: Int = 0, pending: Int = 0) = respond(
+        """{"orderId":1,"refundStatus":"$status","amount":9000,
+           "summary":${summary(remaining = remaining, pending = pending)}}""",
+        status = http,
+    )
+
+    @Test
+    fun refund_sendsKeyReasonAndMemo() {
+        completedOrder()
+        refundAnswer("SUCCEEDED")
+        refund()
+        val sent = server.takeRequest()
+        assertEquals("/api/v1/staff/orders/1/refund", sent.path)
+        assertEquals("key-1", sent.getHeader("Idempotency-Key"))
+        assertEquals(
+            """{"amount":9000,"reason":"위생 문제가 있어요","customerMemo":"죄송합니다"}""",
+            sent.body.readUtf8(),
+        )
+
+        refundAnswer("SUCCEEDED")
+        refund(RefundRequest(100, RefundReason.OTHER, "컵이 깨졌어요", "key-2"))
+        assertEquals(
+            """{"amount":100,"reason":"컵이 깨졌어요","customerMemo":"컵이 깨졌어요"}""",
+            server.takeRequest().body.readUtf8(),
+        )
+        refundAnswer("SUCCEEDED")
+        refund(RefundRequest(100, RefundReason.WRONG_DRINK, "", "key-3"))
+        assertEquals("""{"amount":100,"reason":"음료가 잘못 나왔어요"}""", server.takeRequest().body.readUtf8())
+    }
+
+    @Test
+    fun refund_requested_isShownAsProcessing_evenWhenHistoryStillSaysCompleted() {
+        completedOrder()
+        refundAnswer("REQUESTED", http = 202, pending = 9000)
+
+        assertEquals(RefundResult.Processing, refund())
+
+        assertEquals(OrderStatus.REFUNDED, statusOf("1"))
+        assertTrue(repository.get("1")!!.refundPending)
+        history(ended(1, "COMPLETED"))
+        refreshHistory()
+        assertEquals(OrderStatus.REFUNDED, statusOf("1"))
+        history(ended(1, "REFUNDED"))
+        refreshHistory()
+        assertFalse(repository.get("1")!!.refundPending)
+    }
+
+    @Test
+    fun refund_thatLaterFails_goesBackWhenChecked() = runBlocking {
+        completedOrder()
+        refundAnswer("REQUESTED", http = 202, pending = 9000)
+        repository.refund("1", request)
+        respond("""{"refundStatus":"FAILED"}""")
+
+        repository.loadDetail("1")
+
+        assertEquals(OrderStatus.COMPLETED, statusOf("1"))
+        assertFalse(repository.get("1")!!.refundPending)
+        assertNull(repository.get("1")!!.refundedAt)
+    }
+
+    @Test
+    fun refund_succeededOrFailed() {
+        completedOrder()
+        refundAnswer("FAILED")
+        assertEquals(RefundResult.NeedsAttention, refund())
+        assertEquals(OrderStatus.COMPLETED, statusOf("1"))
+
+        refundAnswer("SUCCEEDED", remaining = 100)
+        assertEquals(RefundResult.Succeeded, refund())
+        assertEquals("남은 금액이 있으면 환불로 바꾸지 않는다", OrderStatus.COMPLETED, statusOf("1"))
+
+        refundAnswer("SUCCEEDED")
+        assertEquals(RefundResult.Succeeded, refund())
+        assertEquals(OrderStatus.REFUNDED, statusOf("1"))
+        assertFalse(repository.get("1")!!.refundPending)
+    }
+
+    @Test
+    fun refund_ruleRejectionsAreNotRetried() {
+        completedOrder()
+        server.enqueue(
+            MockResponse().setResponseCode(409).setBody("""{"code":"PY015","message":"기간이 지났어요."}"""),
+        )
+        assertEquals(RefundResult.Failed("기간이 지났어요.", retryable = false), refund())
+        respond("null", status = 500, code = "C006")
+        assertEquals(RefundResult.Failed(null, retryable = true), refund())
+        assertEquals(OrderStatus.COMPLETED, statusOf("1"))
     }
 
     @Test

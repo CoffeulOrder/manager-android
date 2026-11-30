@@ -15,6 +15,10 @@ import com.ormo.manager.data.RemovedMenu
 import com.ormo.manager.data.MockOrders
 import com.ormo.manager.data.OrderAction
 import com.ormo.manager.data.OrderRepository
+import com.ormo.manager.data.RefundBlock
+import com.ormo.manager.data.RefundCheck
+import com.ormo.manager.data.RefundRequest
+import com.ormo.manager.data.RefundResult
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.data.TransitionResult
@@ -45,6 +49,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.time.ZoneId
+import java.util.UUID
 
 /** 열려 있는 확인창 */
 sealed interface OrderDialog {
@@ -150,11 +155,21 @@ sealed interface OrderEvent {
     /** 접수 대기를 고객이 취소했다. 환불은 서버가 하므로 매장에서 할 일은 없다. */
     data class CustomerCanceled(val pickupNo: Int) : OrderEvent
 
-    /** 서버 주문에서 아직 연결하지 않은 처리(미수령 · 환불) */
-    data object NotConnectedYet : OrderEvent
+    /** 환불을 요청했고 아직 끝나지 않았다. */
+    data class RefundProcessing(val pickupNo: Int, val amount: Int) : OrderEvent
+
+    data class RefundNeedsAttention(val pickupNo: Int) : OrderEvent
+
+    /** 서버가 지금은 환불할 수 없다고 답했다. */
+    data class RefundBlocked(val why: RefundBlock) : OrderEvent
 
     /** 서버에 보낸 처리가 실패했다. [OrderViewModel.retry]로 다시 보낼 수 있다. */
-    data class OrderActionFailed(val orderNo: String, val pickupNo: Int, val serverMessage: String?) : OrderEvent
+    data class OrderActionFailed(
+        val orderNo: String,
+        val pickupNo: Int,
+        val serverMessage: String?,
+        val retryable: Boolean = true,
+    ) : OrderEvent
 
     /** 서버가 영업 상태를 바꾸지 않았다. [OrderViewModel.STORE_RETRY_KEY]로 다시 시도할 수 있다. */
     data class StoreChangeFailed(val serverMessage: String?) : OrderEvent
@@ -864,12 +879,6 @@ class OrderViewModel(
         return failed == null
     }
 
-    private fun notConnectedYet(): Boolean {
-        if (!repository.isRemote) return false
-        emit(OrderEvent.NotConnectedYet)
-        return true
-    }
-
     private fun isExpired(order: Order) = clock() - order.createdAt >= AUTO_CANCEL_MILLIS
 
     private fun autoCancel(order: Order) {
@@ -949,7 +958,7 @@ class OrderViewModel(
     }
 
     fun onNoShowClick(orderNo: String) {
-        if (blockedOffline() || notConnectedYet()) return
+        if (blockedOffline()) return
         val order = repository.get(orderNo) ?: return
         if (!canMarkNoShow(order)) return
         dialog.value = OrderDialog.NoShow(order)
@@ -960,6 +969,13 @@ class OrderViewModel(
         val target = dialog.value as? OrderDialog.NoShow ?: return
         dialog.value = null
         if (blockedOffline()) return
+        if (repository.isRemote) {
+            val order = repository.get(target.order.orderNo) ?: return
+            if (order.status == OrderStatus.READY) {
+                send(order, OrderAction.Cleanup) { emit(OrderEvent.NoShowed(order.pickupNo)) }
+            }
+            return
+        }
         if (repository.transition(target.order.orderNo, OrderStatus.NO_SHOW) == TransitionResult.APPLIED) {
             emit(OrderEvent.NoShowed(target.order.pickupNo))
         }
@@ -974,16 +990,66 @@ class OrderViewModel(
     // ---- 환불 (픽업 완료 · 미수령, 전액) ----------------------------------------------------
 
     fun onRefundClick(orderNo: String) {
-        if (blockedOffline() || notConnectedYet()) return
+        if (blockedOffline()) return
         val order = repository.get(orderNo) ?: return
         if (!OrderTransitions.canTransition(order.status, OrderStatus.REFUNDED)) return
+        if (repository.isRemote) return askRefund(order)
         dialog.value = OrderDialog.Refund(order)
     }
 
-    fun onRefundConfirm(reason: RefundReason) {
+    /** 환불할 수 있는지와 금액을 서버에 물은 뒤에 창을 연다. */
+    private fun askRefund(order: Order) {
+        val orderNo = order.orderNo
+        if (!sending.add(orderNo)) return
+        viewModelScope.launch {
+            val check = repository.checkRefund(orderNo)
+            sending.remove(orderNo)
+            when (check) {
+                is RefundCheck.Allowed -> if (dialog.value == null) {
+                    dialog.value = OrderDialog.Refund(order.copy(totalPrice = check.amount))
+                }
+                is RefundCheck.Blocked -> emit(OrderEvent.RefundBlocked(check.why))
+                is RefundCheck.Failed -> {
+                    failedRequests[orderNo] = { repository.get(orderNo)?.let(::askRefund) }
+                    emit(OrderEvent.OrderActionFailed(orderNo, order.pickupNo, check.serverMessage))
+                }
+            }
+        }
+    }
+
+    private fun sendRefund(order: Order, request: RefundRequest) {
+        val orderNo = order.orderNo
+        if (!sending.add(orderNo)) return
+        viewModelScope.launch {
+            val result = repository.refund(orderNo, request)
+            sending.remove(orderNo)
+            failedRequests.remove(orderNo)
+            when (result) {
+                RefundResult.Succeeded -> emit(OrderEvent.Refunded(order.pickupNo, request.amount))
+                RefundResult.Processing -> emit(OrderEvent.RefundProcessing(order.pickupNo, request.amount))
+                RefundResult.NeedsAttention -> emit(OrderEvent.RefundNeedsAttention(order.pickupNo))
+                is RefundResult.Failed -> {
+                    // 같은 키로 다시 보내야 답을 못 받은 환불이 두 번 되지 않는다.
+                    if (result.retryable) failedRequests[orderNo] = { sendRefund(order, request) }
+                    emit(
+                        OrderEvent.OrderActionFailed(orderNo, order.pickupNo, result.serverMessage, result.retryable),
+                    )
+                }
+            }
+        }
+    }
+
+    fun onRefundConfirm(reason: RefundReason, memo: String = "") {
         val target = dialog.value as? OrderDialog.Refund ?: return
         dialog.value = null
         if (blockedOffline()) return
+        if (repository.isRemote) {
+            sendRefund(
+                target.order,
+                RefundRequest(target.order.totalPrice, reason, memo, UUID.randomUUID().toString()),
+            )
+            return
+        }
         cancelPaymentThenTransition(
             orderNo = target.order.orderNo,
             to = OrderStatus.REFUNDED,
@@ -1008,7 +1074,7 @@ class OrderViewModel(
 
     /** 예시 주문 1건을 접수 대기에 추가한다. 나중에 이 함수와 푸터의 버튼만 지우면 된다. */
     fun addTestOrder() {
-        if (blockedOffline() || notConnectedYet()) return
+        if (repository.isRemote || blockedOffline()) return
         // 잠시 중지·마감 중에는 서버가 새 주문을 막는 것처럼 받지 않는다.
         if (store.value.status != StoreStatus.Open) {
             emit(OrderEvent.OrdersNotAccepted)
@@ -1032,7 +1098,7 @@ class OrderViewModel(
 
     /** 가장 오래된 접수 대기를 [delayMillis] 뒤에 고객이 취소한 것처럼 바꾼다. */
     fun cancelByCustomerForTest(delayMillis: Long = 0) {
-        if (blockedOffline() || notConnectedYet()) return
+        if (repository.isRemote || blockedOffline()) return
         val target = repository.orders.value
             .filter { it.status == OrderStatus.REQUESTED }
             .minByOrNull { it.createdAt } ?: return
