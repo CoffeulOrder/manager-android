@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.time.Instant
+import java.time.LocalDate
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 
@@ -38,21 +39,34 @@ private data class HistoryItem(
     val completedAt: OffsetDateTime?,
 )
 
-/** MS-22 · 24 · 25 · 26 응답. 요청마다 해당하는 시각 하나가 온다. */
+/** MS-22 · 23 · 24 · 25 · 26 응답. 요청마다 해당하는 항목만 온다. */
 private data class ActionResponse(
     val acceptedAt: OffsetDateTime?,
     val readyAt: OffsetDateTime?,
     val completedAt: OffsetDateTime?,
+    val rejectedAt: OffsetDateTime?,
+    /** SUCCEEDED · REQUESTED · FAILED */
+    val refundStatus: String?,
+    val refundAmount: Int?,
 )
+
+/** 화면의 거절 사유 → 서버의 사유 코드(F2) */
+private fun rejectBody(reason: RejectReason): Map<String, String> = when (reason) {
+    RejectReason.OUT_OF_STOCK -> mapOf("reasonCode" to "SOLD_OUT")
+    RejectReason.OVERLOAD -> mapOf("reasonCode" to "STORE_BUSY")
+    RejectReason.CLOSING_SOON -> mapOf("reasonCode" to "STORE_CLOSING")
+    RejectReason.STORE_ISSUE -> mapOf("reasonCode" to "OTHER", "reasonDetail" to "가게 사정")
+}
 
 /** 서버의 영업일 기준 */
 private val BUSINESS_ZONE = ZoneOffset.ofHours(9)
 
 /**
- * 서버의 주문(MS-20 · MS-21)을 [refresh]할 때마다 받아 오고, 수락 · 조리 완료 · 픽업 완료(MS-22 ~ MS-26)를 보낸다.
- * 거절 · 미수령 · 환불은 아직 보내지 않는다.
+ * 서버의 주문(MS-20 · MS-21)을 [refresh]할 때마다 받아 오고, 수락 · 거절 · 조리 완료 · 픽업 완료(MS-22 ~ MS-26)를
+ * 보낸다. 미수령 · 환불은 아직 보내지 않는다.
  *
- * 서버가 아직 주지 않는 값은 비워 둔다: 고객 이름(B1), 수령 방법(B2), 진행 중 금액(B6), 줄 단가(B8).
+ * 서버가 아직 주지 않는 값은 비워 둔다: 고객 이름(B1), 수령 방법(B2), 줄 단가(B8). 진행 중 목록에는 금액이 없어
+ * (B6) 필요할 때 [loadAmount]로 내역에서 받는다.
  * 수락 · 조리 완료 시각은 목록에 없어(B6) 이 앱에서 처리한 주문만 응답의 값으로 채운다. 시각은 서버 시각과의 차이를 더해 태블릿 시계 기준으로 바꾼다(F8).
  *
  * 메인 스레드에서만 부른다.
@@ -138,7 +152,7 @@ class ServerOrderRepository(
             lines = items.orEmpty().filterNotNull().map {
                 OrderLine(it.menuName.orEmpty(), price = 0, qty = it.quantity ?: 1, options = it.options.orEmpty().filterNotNull())
             },
-            totalPrice = 0,
+            totalPrice = known?.totalPrice ?: 0,
             status = appStatus,
             acceptedAt = known?.acceptedAt,
             readyAt = known?.readyAt,
@@ -152,17 +166,32 @@ class ServerOrderRepository(
      * 내역을 못 받으면 그대로 두고 다음에 다시 묻는다. 내역에도 없으면 뺀다.
      */
     private suspend fun settle(id: Long, gone: List<Order>, offset: Long): List<Order> =
-        gone.groupBy { Instant.ofEpochMilli(it.createdAt - offset).atOffset(BUSINESS_ZONE).toLocalDate() }
+        gone.groupBy { businessDate(it, offset) }
             .flatMap { (date, orders) ->
-                val history = api.send<HistoryResponse>(
-                    method = HttpMethod.GET,
-                    path = "/api/v1/staff/stores/$id/orders",
-                    type = HistoryResponse::class.java,
-                    query = mapOf("date" to date.toString()),
-                ).getOrNull()?.data?.orders ?: return@flatMap orders
-                val ended = history.filterNotNull().associateBy { it.orderId.toString() }
-                orders.mapNotNull { order -> ended[order.orderNo]?.let { order.endedAs(it, offset) } }
+                val history = history(id, date) ?: return@flatMap orders
+                orders.mapNotNull { order -> history[order.orderNo]?.let { order.endedAs(it, offset) } }
             }
+
+    private fun businessDate(order: Order, offset: Long): LocalDate =
+        Instant.ofEpochMilli(order.createdAt - offset).atOffset(BUSINESS_ZONE).toLocalDate()
+
+    /** 그 영업일의 내역(주문번호 → 항목). 못 받으면 null */
+    private suspend fun history(id: Long, date: LocalDate): Map<String, HistoryItem>? =
+        api.send<HistoryResponse>(
+            method = HttpMethod.GET,
+            path = "/api/v1/staff/stores/$id/orders",
+            type = HistoryResponse::class.java,
+            query = mapOf("date" to date.toString()),
+        ).getOrNull()?.data?.orders?.filterNotNull()?.associateBy { it.orderId.toString() }
+
+    override suspend fun loadAmount(orderNo: String) {
+        val id = loadedStore ?: return
+        val order = get(orderNo) ?: return
+        val amount = history(id, businessDate(order, offset))?.get(orderNo)?.totalAmount ?: return
+        if (id != loadedStore) return
+        applied += 1
+        state.value = state.value.map { if (it.orderNo == orderNo) it.copy(totalPrice = amount) else it }
+    }
 
     private fun Order.endedAs(item: HistoryItem, offset: Long): Order? {
         val end = when (item.status) {
@@ -181,6 +210,8 @@ class ServerOrderRepository(
             updatedAt = clock(),
             closedAt = closedAt,
             closedAs = end,
+            // 내역에는 환불 상태가 없다.
+            refundPending = end != OrderStatus.COMPLETED,
         )
     }
 
@@ -190,9 +221,10 @@ class ServerOrderRepository(
         val id = orderNo.toLongOrNull() ?: return ActionResult.Failed()
         val store = loadedStore
         val result = when (action) {
-            OrderAction.ACCEPT -> accept(id)
-            OrderAction.READY -> ready(id)
-            OrderAction.COMPLETE -> post(id, "complete")
+            OrderAction.Accept -> accept(id)
+            OrderAction.Ready -> ready(id)
+            OrderAction.Complete -> post(id, "complete")
+            is OrderAction.Reject -> post(id, "reject", rejectBody(action.reason))
         }
         val error = result.exceptionOrNull()
         // 묻는 동안 다른 매장으로 다시 로그인했으면 반영하지 않는다.
@@ -231,11 +263,12 @@ class ServerOrderRepository(
         return if (started.isSuccess) post(id, "ready") else started
     }
 
-    private suspend fun post(id: Long, action: String): Result<ActionResponse?> =
+    private suspend fun post(id: Long, action: String, body: Any? = null): Result<ActionResponse?> =
         api.send<ActionResponse>(
             method = HttpMethod.POST,
             path = "/api/v1/staff/orders/$id/$action",
             type = ActionResponse::class.java,
+            body = body,
         ).map { it.data }
 
     private fun ApiException.Rejected.currentStatus(): String? =
@@ -249,21 +282,34 @@ class ServerOrderRepository(
         fun local(time: OffsetDateTime?) = time?.let { it.toInstant().toEpochMilli() + offset } ?: clock()
         change(orderNo) { order ->
             when (action) {
-                OrderAction.ACCEPT -> order.copy(
+                OrderAction.Accept -> order.copy(
                     status = OrderStatus.ACCEPTED,
                     acceptedAt = local(response?.acceptedAt),
                 )
-                OrderAction.READY -> order.copy(status = OrderStatus.READY, readyAt = local(response?.readyAt))
-                OrderAction.COMPLETE -> {
+                OrderAction.Ready -> order.copy(status = OrderStatus.READY, readyAt = local(response?.readyAt))
+                OrderAction.Complete -> {
                     val at = local(response?.completedAt)
                     order.copy(status = OrderStatus.COMPLETED, closedAt = at, closedAs = OrderStatus.COMPLETED)
                 }
+                is OrderAction.Reject -> order.copy(
+                    status = OrderStatus.REJECTED,
+                    rejectReason = action.reason,
+                    totalPrice = response?.refundAmount ?: order.totalPrice,
+                    closedAt = local(response?.rejectedAt),
+                    closedAs = OrderStatus.REJECTED,
+                    refundPending = response?.refundStatus != "SUCCEEDED",
+                )
             }
         }
     }
 
     private fun applyCanceled(orderNo: String) = change(orderNo) {
-        it.copy(status = OrderStatus.CUSTOMER_CANCELED, closedAt = clock(), closedAs = OrderStatus.CUSTOMER_CANCELED)
+        it.copy(
+            status = OrderStatus.CUSTOMER_CANCELED,
+            closedAt = clock(),
+            closedAs = OrderStatus.CUSTOMER_CANCELED,
+            refundPending = true,
+        )
     }
 
     private fun change(orderNo: String, change: (Order) -> Order) {

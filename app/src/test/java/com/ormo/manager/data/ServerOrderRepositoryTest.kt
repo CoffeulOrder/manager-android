@@ -1,6 +1,7 @@
 package com.ormo.manager.data
 
 import com.ormo.manager.domain.OrderStatus
+import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.network.ApiClient
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -114,6 +115,8 @@ class ServerOrderRepositoryTest {
         assertEquals("/api/v1/staff/stores/3/orders?date=2026-11-29", server.takeRequest().path)
         assertEquals(OrderStatus.CUSTOMER_CANCELED, statusOf("1"))
         assertEquals(9000, repository.get("1")!!.totalPrice)
+        assertTrue("내역만으로는 환불이 끝났는지 모른다", repository.get("1")!!.refundPending)
+        assertFalse(repository.get("2")!!.refundPending)
         assertEquals(OrderStatus.COMPLETED, statusOf("2"))
         assertEquals(millis("2026-11-29T12:01:00+09:00"), repository.get("2")!!.closedAt)
         assertEquals("두 목록 사이에 바뀌는 중이면 그대로", OrderStatus.REQUESTED, statusOf("3"))
@@ -196,7 +199,7 @@ class ServerOrderRepositoryTest {
         done("""{"orderId":1,"status":"ACCEPTED","acceptedAt":"2026-11-29T11:59:00+09:00"}""")
         done("""{"orderId":1,"status":"MAKING","makingAt":"2026-11-29T11:59:01+09:00"}""")
 
-        assertEquals(ActionResult.Done, send("1", OrderAction.ACCEPT))
+        assertEquals(ActionResult.Done, send("1", OrderAction.Accept))
 
         assertEquals(listOf("1/accept", "1/start"), sentPaths())
         assertEquals(OrderStatus.ACCEPTED, statusOf("1"))
@@ -213,9 +216,9 @@ class ServerOrderRepositoryTest {
         refresh()
         done()
         respond("null", status = 500, code = "C006")
-        assertEquals(ActionResult.Done, send("1", OrderAction.ACCEPT))
+        assertEquals(ActionResult.Done, send("1", OrderAction.Accept))
         invalid("MAKING")
-        assertEquals(ActionResult.Done, send("2", OrderAction.ACCEPT))
+        assertEquals(ActionResult.Done, send("2", OrderAction.Accept))
 
         assertEquals(OrderStatus.ACCEPTED, statusOf("1"))
         assertEquals(OrderStatus.ACCEPTED, statusOf("2"))
@@ -229,7 +232,7 @@ class ServerOrderRepositoryTest {
         done()
         done("""{"readyAt":"2026-11-29T12:00:00+09:00"}""")
 
-        assertEquals(ActionResult.Done, send("1", OrderAction.READY))
+        assertEquals(ActionResult.Done, send("1", OrderAction.Ready))
 
         assertEquals(listOf("1/ready", "1/start", "1/ready"), sentPaths())
         assertEquals(OrderStatus.READY, statusOf("1"))
@@ -242,7 +245,7 @@ class ServerOrderRepositoryTest {
         refresh()
         done("""{"completedAt":"2026-11-29T12:00:00+09:00"}""")
 
-        assertEquals(ActionResult.Done, send("1", OrderAction.COMPLETE))
+        assertEquals(ActionResult.Done, send("1", OrderAction.Complete))
 
         assertEquals(OrderStatus.COMPLETED, statusOf("1"))
         assertEquals(OrderStatus.COMPLETED, repository.get("1")!!.closedAs)
@@ -255,7 +258,7 @@ class ServerOrderRepositoryTest {
         refresh()
         invalid("CANCELED")
 
-        assertEquals(ActionResult.CanceledByCustomer, send("1", OrderAction.ACCEPT))
+        assertEquals(ActionResult.CanceledByCustomer, send("1", OrderAction.Accept))
 
         assertEquals(OrderStatus.CUSTOMER_CANCELED, statusOf("1"))
         assertEquals(listOf("1/accept"), sentPaths())
@@ -267,17 +270,88 @@ class ServerOrderRepositoryTest {
         refresh()
 
         respond("null", status = 500, code = "C006")
-        assertEquals(ActionResult.Failed(null), send("1", OrderAction.ACCEPT))
+        assertEquals(ActionResult.Failed(null), send("1", OrderAction.Accept))
         invalid("REJECTED")
-        assertEquals(ActionResult.Failed(null), send("1", OrderAction.ACCEPT))
+        assertEquals(ActionResult.Failed(null), send("1", OrderAction.Accept))
         for (code in listOf("C005" to 429, "C007" to 409)) {
             server.enqueue(
                 MockResponse().setResponseCode(code.second)
                     .setBody("""{"code":"${code.first}","message":"잠시 후 다시"}"""),
             )
-            assertEquals(ActionResult.Failed("잠시 후 다시"), send("1", OrderAction.ACCEPT))
+            assertEquals(ActionResult.Failed("잠시 후 다시"), send("1", OrderAction.Accept))
         }
         assertEquals(OrderStatus.REQUESTED, statusOf("1"))
+    }
+
+    private fun rejected(refundStatus: String, status: Int = 200) = respond(
+        """{"orderId":1,"status":"REJECTED","rejectedAt":"2026-11-29T11:59:00+09:00",
+           "refundStatus":"$refundStatus","refundAmount":9000}""",
+        status = status,
+    )
+
+    @Test
+    fun reject_sendsTheServerReasonCodes() {
+        val expected = listOf(
+            RejectReason.OUT_OF_STOCK to """{"reasonCode":"SOLD_OUT"}""",
+            RejectReason.OVERLOAD to """{"reasonCode":"STORE_BUSY"}""",
+            RejectReason.CLOSING_SOON to """{"reasonCode":"STORE_CLOSING"}""",
+            RejectReason.STORE_ISSUE to """{"reasonCode":"OTHER","reasonDetail":"가게 사정"}""",
+        )
+        board(item(1, "REQUESTED"))
+        refresh()
+        server.takeRequest()
+
+        expected.forEach { (reason, body) ->
+            rejected("SUCCEEDED")
+            send("1", OrderAction.Reject(reason))
+            val request = server.takeRequest()
+            assertEquals("/api/v1/staff/orders/1/reject", request.path)
+            assertEquals(body, request.body.readUtf8())
+        }
+    }
+
+    @Test
+    fun reject_keepsAmountReasonAndWhetherTheRefundFinished() {
+        for ((refund, status, pending) in listOf(
+            Triple("SUCCEEDED", 200, false),
+            Triple("REQUESTED", 202, true),
+            Triple("FAILED", 200, true),
+        )) {
+            storeId = storeId!! + 1
+            runBlocking { repository.load() }
+            board(item(1, "REQUESTED"))
+            refresh()
+            rejected(refund, status)
+
+            assertEquals(ActionResult.Done, send("1", OrderAction.Reject(RejectReason.OVERLOAD)))
+
+            val order = repository.get("1")!!
+            assertEquals(OrderStatus.REJECTED, order.status)
+            assertEquals(RejectReason.OVERLOAD, order.rejectReason)
+            assertEquals(9000, order.totalPrice)
+            assertEquals(millis("2026-11-29T12:01:00+09:00"), order.closedAt)
+            assertEquals(refund, pending, order.refundPending)
+        }
+    }
+
+    @Test
+    fun amount_isReadFromThatDaysHistory_andStays() = runBlocking {
+        board(item(1, "REQUESTED"))
+        repository.refresh()
+        server.takeRequest()
+        respond("null", status = 500, code = "C006")
+        repository.loadAmount("1")
+        assertEquals(0, repository.get("1")!!.totalPrice)
+        server.takeRequest()
+
+        history("""{"orderId":1,"status":"REQUESTED","totalAmount":9000}""")
+        repository.loadAmount("1")
+
+        assertEquals("/api/v1/staff/stores/3/orders?date=2026-11-29", server.takeRequest().path)
+        assertEquals(9000, repository.get("1")!!.totalPrice)
+        board(item(1, "REQUESTED"))
+        repository.refresh()
+        assertEquals(9000, repository.get("1")!!.totalPrice)
     }
 
     @Test
@@ -298,7 +372,7 @@ class ServerOrderRepositoryTest {
         val late = async { repository.refresh() }
         delay(100)
 
-        repository.send("1", OrderAction.ACCEPT)
+        repository.send("1", OrderAction.Accept)
 
         assertTrue(late.await())
         assertEquals(OrderStatus.ACCEPTED, statusOf("1"))

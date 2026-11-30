@@ -180,16 +180,24 @@ fun RejectDialog(
     order: Order,
     onConfirm: (RejectReason, List<String>) -> Unit,
     onDismiss: () -> Unit,
+    /** false면 "오늘만 품절로 바꾸기"를 보이지 않는다(품절을 서버에 보내지 못할 때). */
+    offerSoldOut: Boolean = true,
 ) {
     var selected by rememberSaveable { mutableStateOf<RejectReason?>(null) }
-    val menus = order.lines.map { it.name }.distinct()
+    val menus = if (offerSoldOut) order.lines.map { it.name }.distinct() else emptyList()
     // 품절을 고르면 메뉴마다 "오늘만 품절로 바꾸기"가 체크된 채로 보인다.
     var unchecked by rememberSaveable { mutableStateOf(emptyList<String>()) }
-    val amount = formatWon(order.totalPrice)
+    // 서버 주문의 금액을 아직 못 받았으면 숫자 없이 말한다. "0원"이라고 하지 않는다.
+    val amount = order.totalPrice.takeIf { it > 0 }?.let { formatWon(it) }
+    val previewAmount = amount ?: stringResource(R.string.preview_amount_unknown)
 
     FormDialog(
         title = stringResource(R.string.dialog_reject_title, order.pickupNo),
-        description = stringResource(R.string.dialog_reject_description, amount),
+        description = if (amount != null) {
+            stringResource(R.string.dialog_reject_description, amount)
+        } else {
+            stringResource(R.string.dialog_reject_description_no_amount)
+        },
         confirmText = stringResource(R.string.dialog_reject_confirm),
         confirmEnabled = selected != null,
         onConfirm = { selected?.let { onConfirm(it, menus - unchecked.toSet()) } },
@@ -217,7 +225,7 @@ fun RejectDialog(
             }
         }
         // 고객이 받을 알림 미리보기. 사유를 바꾸면 둘째 줄이 바뀐다.
-        selected?.let { CustomerPreview(it, amount) }
+        selected?.let { CustomerPreview(it, previewAmount) }
     }
 }
 

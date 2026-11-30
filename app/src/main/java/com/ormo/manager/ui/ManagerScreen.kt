@@ -43,6 +43,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.ormo.manager.R
+import com.ormo.manager.network.ServerConfig
 import com.ormo.manager.data.LocalMenuPhotoStore
 import com.ormo.manager.domain.BusinessInfo
 import com.ormo.manager.domain.StoreStatus
@@ -672,6 +673,8 @@ fun ManagerScreen(
     when (val dialog = state.dialog) {
         is OrderDialog.Reject -> RejectDialog(
             order = dialog.order,
+            // 품절 API를 연결하면 항상 보인다.
+            offerSoldOut = !ServerConfig.USE_SERVER,
             onConfirm = viewModel::onRejectConfirm,
             onDismiss = viewModel::onDialogDismiss,
         )

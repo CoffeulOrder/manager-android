@@ -11,7 +11,14 @@ import kotlinx.coroutines.flow.asStateFlow
 enum class TransitionResult { APPLIED, NOT_FOUND, NOT_ALLOWED, REASON_REQUIRED }
 
 /** 서버에 보내는 주문 처리 */
-enum class OrderAction { ACCEPT, READY, COMPLETE }
+sealed interface OrderAction {
+    data object Accept : OrderAction
+    data object Ready : OrderAction
+    data object Complete : OrderAction
+
+    /** 거절. 환불은 서버가 한다. */
+    data class Reject(val reason: RejectReason) : OrderAction
+}
 
 sealed interface ActionResult {
     data object Done : ActionResult
@@ -39,6 +46,9 @@ interface OrderRepository {
 
     /** 서버에 처리를 보낸다([isRemote]일 때만). 성공하면 [orders]에 반영한 뒤 돌려준다. */
     suspend fun send(orderNo: String, action: OrderAction): ActionResult = ActionResult.Failed()
+
+    /** 아직 모르는 주문 금액을 받아 [orders]에 채운다. 못 받으면 그대로 둔다. */
+    suspend fun loadAmount(orderNo: String) {}
 
     fun get(orderNo: String): Order?
 

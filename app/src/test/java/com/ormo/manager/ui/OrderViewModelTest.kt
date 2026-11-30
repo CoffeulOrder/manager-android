@@ -329,6 +329,15 @@ class OrderViewModelTest {
         /** 있으면 답을 미룬다. */
         var gate: CompletableDeferred<Unit>? = null
 
+        var amount: Int? = null
+
+        override suspend fun loadAmount(orderNo: String) {
+            gate?.await()
+            val value = amount ?: return
+            server = server.map { if (it.orderNo == orderNo) it.copy(totalPrice = value) else it }
+            state.value = server
+        }
+
         override val isRemote = true
         override val orders: StateFlow<List<Order>> = state
 
@@ -339,8 +348,9 @@ class OrderViewModelTest {
             val to = when {
                 answer == ActionResult.CanceledByCustomer -> OrderStatus.CUSTOMER_CANCELED
                 answer != ActionResult.Done -> return answer
-                action == OrderAction.ACCEPT -> OrderStatus.ACCEPTED
-                action == OrderAction.READY -> OrderStatus.READY
+                action == OrderAction.Accept -> OrderStatus.ACCEPTED
+                action == OrderAction.Ready -> OrderStatus.READY
+                action is OrderAction.Reject -> OrderStatus.REJECTED
                 else -> OrderStatus.COMPLETED
             }
             server = server.map { if (it.orderNo == orderNo) it.copy(status = to) else it }
@@ -418,10 +428,9 @@ class OrderViewModelTest {
         val events = collectEvents(vm)
         vm.reload()
 
-        vm.onRejectClick("a")
         vm.onRefundClick("d")
 
-        assertEquals(List(2) { OrderEvent.NotConnectedYet }, events)
+        assertEquals(listOf<OrderEvent>(OrderEvent.NotConnectedYet), events)
         assertNull(vm.uiState.value.dialog)
         assertTrue(gateway.calls.isEmpty())
         assertTrue(orders.sent.isEmpty())
@@ -438,7 +447,7 @@ class OrderViewModelTest {
         vm.onAccept("a")
         vm.onAccept("a")
         assertEquals(1, vm.uiState.value.pending.size)
-        assertEquals(listOf("a ACCEPT"), orders.sent)
+        assertEquals(listOf("a Accept"), orders.sent)
         orders.gate!!.complete(Unit)
 
         assertEquals(1, vm.uiState.value.preparing.size)
@@ -461,7 +470,7 @@ class OrderViewModelTest {
         vm.onCooked("a")
         assertTrue(orders.sent.isEmpty())
         advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
-        assertEquals(listOf("a READY"), orders.sent)
+        assertEquals(listOf("a Ready"), orders.sent)
         assertEquals(1, vm.uiState.value.ready.size)
         orders.gate!!.complete(Unit)
 
@@ -479,7 +488,7 @@ class OrderViewModelTest {
 
         vm.onPickedUp("a")
 
-        assertEquals(listOf("a READY", "a COMPLETE"), orders.sent)
+        assertEquals(listOf("a Ready", "a Complete"), orders.sent)
         assertEquals(listOf<OrderEvent>(OrderEvent.PickedUp(PICKUP_NO)), events)
         assertTrue(vm.uiState.value.ready.isEmpty())
     }
@@ -499,7 +508,7 @@ class OrderViewModelTest {
 
         vm.retry("a")
 
-        assertEquals(listOf("a READY", "a COMPLETE", "a COMPLETE"), orders.sent)
+        assertEquals(listOf("a Ready", "a Complete", "a Complete"), orders.sent)
         assertEquals(OrderEvent.PickedUp(PICKUP_NO), events.last())
 
         orders.server = listOf(order("b", status = OrderStatus.ACCEPTED))
@@ -538,19 +547,102 @@ class OrderViewModelTest {
         assertTrue(gateway.calls.isEmpty())
     }
 
+    private fun OrderViewModel.closeCancelingPending() {
+        onCloseClick()
+        onCloseConfirm()
+        onCancelPendingAndClose()
+    }
+
+    private fun remoteViewModel(orders: RemoteOrders, menus: InMemoryMenuRepository) = OrderViewModel(
+        repository = orders,
+        paymentGateway = gateway,
+        clock = { now },
+        menuRepository = menus,
+    )
+
     @Test
-    fun serverOrders_closingWithPendingIsBlocked() = runTest {
-        val vm = remoteViewModel(RemoteOrders(listOf(order("a"))))
+    fun serverClose_rejectsEveryPendingOrderFirst() = runTest {
+        val orders = RemoteOrders(listOf(order("a"), order("b"), order("c", status = OrderStatus.ACCEPTED)))
+        val vm = remoteViewModel(orders)
         val events = collectEvents(vm)
         vm.reload()
 
-        vm.onCloseClick()
-        vm.onCloseConfirm()
-        vm.onCancelPendingAndClose()
+        vm.closeCancelingPending()
+
+        val reject = OrderAction.Reject(RejectReason.CLOSING_SOON)
+        assertEquals(listOf("a $reject", "b $reject"), orders.sent)
+        assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+        assertTrue("건마다 알리지 않는다", events.isEmpty())
+        assertTrue("서버 주문의 환불은 앱이 부르지 않는다", gateway.calls.isEmpty())
+    }
+
+    @Test
+    fun serverClose_staysOpenWhenARejectFails() = runTest {
+        val orders = RemoteOrders(listOf(order("a"), order("b")))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.answers += ActionResult.Failed()
+
+        vm.closeCancelingPending()
 
         assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
-        assertNull(vm.uiState.value.storeDialog)
-        assertEquals(listOf<OrderEvent>(OrderEvent.NotConnectedYet), events)
+        assertEquals(listOf<OrderEvent>(OrderEvent.OrderActionFailed("a", PICKUP_NO, null)), events)
+        assertEquals("나머지는 계속 거절한다", 2, orders.sent.size)
+    }
+
+    @Test
+    fun serverClose_asksAgainWhenAnotherOrderArrivedMeanwhile() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+        orders.gate = CompletableDeferred()
+        vm.closeCancelingPending()
+        orders.server = orders.server + order("late")
+
+        orders.gate!!.complete(Unit)
+
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        assertEquals(StoreDialog.CloseWithPending(1), vm.uiState.value.storeDialog)
+    }
+
+    private fun unpriced(no: String) = order(no, total = 0)
+
+    @Test
+    fun serverReject_opensAtOnce_fillsTheAmount_andIsSentWithoutPaymentCancel() = runTest {
+        val orders = RemoteOrders(listOf(unpriced("a"))).apply { amount = 9_000 }
+        val menus = InMemoryMenuRepository(listOf(MenuItem("아메리카노", 4_000, MenuCategory.COFFEE)))
+        val vm = remoteViewModel(orders, menus)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.gate = CompletableDeferred()
+
+        vm.onRejectClick("a")
+        assertEquals(0, (vm.uiState.value.dialog as OrderDialog.Reject).order.totalPrice)
+        orders.gate!!.complete(Unit)
+        assertEquals(9_000, (vm.uiState.value.dialog as OrderDialog.Reject).order.totalPrice)
+
+        vm.onRejectConfirm(RejectReason.OUT_OF_STOCK, listOf("아메리카노"))
+
+        assertEquals(listOf("a ${OrderAction.Reject(RejectReason.OUT_OF_STOCK)}"), orders.sent)
+        assertEquals(listOf<OrderEvent>(OrderEvent.Rejected(PICKUP_NO)), events)
+        assertTrue(vm.uiState.value.pending.isEmpty())
+        assertTrue(gateway.calls.isEmpty())
+        assertTrue("품절은 아직 서버에 보내지 못하므로 앱에서만 바꾸지 않는다", vm.menus.value.none { it.soldOut })
+    }
+
+    @Test
+    fun serverReject_lateAmountDoesNotReopenAClosedDialog() = runTest {
+        val orders = RemoteOrders(listOf(unpriced("a"))).apply { amount = 9_000 }
+        val vm = remoteViewModel(orders)
+        vm.reload()
+        orders.gate = CompletableDeferred()
+        vm.onRejectClick("a")
+        vm.onDialogDismiss()
+
+        orders.gate!!.complete(Unit)
+
+        assertNull(vm.uiState.value.dialog)
     }
 
     @Test
