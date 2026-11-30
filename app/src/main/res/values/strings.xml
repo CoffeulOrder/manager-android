@@ -20,8 +20,8 @@
     <string name="add_test_order">테스트 주문 추가</string>
 
     <!-- 주문 보드 -->
-    <string name="column_pending">접수 대기</string>
-    <string name="column_preparing">제조중</string>
+    <string name="column_pending">수락 대기</string>
+    <string name="column_preparing">제조 중</string>
     <string name="column_ready">픽업 대기</string>
     <string name="empty_pending">새 주문을 기다리고 있어요</string>
     <string name="empty_pending_closed">지금은 주문을 받지 않아요</string>
@@ -54,7 +54,7 @@
     <string name="filter_all">전체</string>
     <string name="filter_completed">픽업 완료</string>
     <string name="filter_canceled">거절·취소</string>
-    <string name="filter_no_show">미수령</string>
+    <string name="filter_no_show">미수령 폐기</string>
     <string name="search_hint">픽업 번호로 찾기</string>
     <string name="search_clear">검색어 지우기</string>
     <string name="header_number_name">번호 · 이름</string>
@@ -66,8 +66,8 @@
     <string name="menu_summary_more">%1$s 외 %2$d개</string>
     <string name="menu_summary_options">%1$s · %2$s</string>
     <string name="status_completed">픽업 완료</string>
-    <string name="status_no_show">미수령</string>
-    <string name="status_rejected">거절</string>
+    <string name="status_no_show">미수령 폐기</string>
+    <string name="status_rejected">거절됨</string>
     <string name="status_auto_canceled">자동 취소</string>
     <string name="status_customer_canceled">고객 취소</string>
     <string name="status_store_canceled">매장 취소</string>
@@ -87,6 +87,8 @@
     <string name="search_empty_body">번호를 다시 확인해 주세요</string>
     <string name="detail_close">상세 닫기</string>
     <string name="callout_rejected">%1$s에 거절했어요. 사유: %2$s\n결제 금액 %3$s은 고객에게 전액 환불됐어요</string>
+    <string name="callout_rejected_refunding">%1$s에 거절했어요. 사유: %2$s\n결제 금액 %3$s은 환불을 처리하고 있어요</string>
+    <string name="callout_customer_canceled_refunding">%1$s에 고객이 주문을 취소했어요\n결제 금액은 환불을 처리하고 있어요</string>
     <string name="callout_sold_out">%1$s를 오늘만 품절로 바꿨어요</string>
     <string name="callout_auto_canceled">10분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 고객에게 전액 환불됐어요</string>
     <string name="callout_customer_canceled">%1$s에 고객이 주문을 취소했어요\n결제 금액은 고객에게 전액 환불됐어요</string>
@@ -119,7 +121,7 @@
     <string name="close_title">오늘 영업을 마감할까요?</string>
     <string name="close_body">마감하면 고객이 주문할 수 없어요</string>
     <string name="close_confirm">마감하기</string>
-    <string name="close_pending_title">접수 대기 주문이 %1$d건 있어요</string>
+    <string name="close_pending_title">수락 대기 주문이 %1$d건 있어요</string>
     <string name="close_pending_body">마감하면 남은 주문을 모두 취소하고\n고객에게 전액 환불해요</string>
     <string name="close_pending_confirm">모두 취소하기</string>
 
@@ -141,7 +143,7 @@
     <string name="option_group_optional">%1$s · 선택</string>
     <string name="option_group_optional_max">%1$s · 선택 · 최대 %2$d개</string>
     <string name="option_subtitle">+%1$s · 메뉴 %2$d개</string>
-    <string name="snackbar_sold_out_pending">접수 대기 주문 %1$d건이 있어요</string>
+    <string name="snackbar_sold_out_pending">수락 대기 주문 %1$d건이 있어요</string>
 
     <!-- 2차 비밀번호 -->
     <string name="pin_enter_title">2차 비밀번호를 입력해 주세요</string>
@@ -304,7 +306,7 @@
     <string name="update_body">주문을 안정적으로 받으려면 업데이트가 필요해요</string>
     <string name="update_later">나중에</string>
     <string name="update_now">업데이트</string>
-    <string name="update_after_orders">업데이트 전에 접수 대기를 먼저 처리해 주세요</string>
+    <string name="update_after_orders">업데이트 전에 수락 대기를 먼저 처리해 주세요</string>
     <!-- 개발 빌드 전용 -->
     <string name="test_status">테스트 상태</string>
     <string name="test_maintenance_start">서비스 점검 시작</string>
@@ -363,6 +365,9 @@
     <string name="dialog_confirm">확인</string>
     <string name="dialog_reject_title">%1$d번 주문을 거절할까요?</string>
     <string name="dialog_reject_description">결제 금액 %1$s은 고객에게 전액 환불돼요</string>
+    <string name="dialog_reject_description_no_amount">결제 금액은 고객에게 전액 환불돼요</string>
+    <!-- 고객 알림 미리보기에서 금액을 모를 때 "결제한 ○○은"에 넣는다. -->
+    <string name="preview_amount_unknown">금액</string>
     <string name="dialog_reject_label">거절 사유</string>
     <string name="dialog_reject_confirm">거절하기</string>
     <string name="sold_out_today">%1$s를 오늘만 품절로 바꾸기</string>
@@ -413,7 +418,7 @@
     <string name="snackbar_auto_canceled">%1$d번 주문이 자동으로 취소됐어요</string>
     <string name="snackbar_refunded">%1$d번 주문 %2$s을 환불했어요</string>
     <string name="snackbar_payment_failed">%1$d번 주문을 처리하지 못했어요</string>
-    <!-- 거절 · 미수령 · 환불 API를 연결하기 전에만 쓴다. 연결하면 지운다. -->
+    <!-- 미수령 · 환불 API를 연결하기 전에만 쓴다. 연결하면 지운다. -->
     <string name="snackbar_not_connected">아직 준비 중인 기능이에요</string>
     <string name="snackbar_store_failed">영업 상태를 바꾸지 못했어요</string>
 

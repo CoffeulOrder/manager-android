@@ -458,7 +458,8 @@ private fun StatusCallout(order: Order) {
     when (order.status) {
         OrderStatus.REJECTED -> {
             val reason = order.rejectReason?.let { stringResource(rejectReasonShortRes(it)) }.orEmpty()
-            var body = stringResource(R.string.callout_rejected, time, reason, formatWon(order.totalPrice))
+            val text = if (order.refundPending) R.string.callout_rejected_refunding else R.string.callout_rejected
+            var body = stringResource(text, time, reason, formatWon(order.totalPrice))
             order.soldOutMenus.forEach { body += "\n" + stringResource(R.string.callout_sold_out, it) }
             Callout(stringResource(R.string.status_rejected), body, BadgeTone.DANGER)
         }
@@ -469,7 +470,14 @@ private fun StatusCallout(order: Order) {
         )
         OrderStatus.CUSTOMER_CANCELED -> Callout(
             stringResource(R.string.status_customer_canceled),
-            stringResource(R.string.callout_customer_canceled, time),
+            stringResource(
+                if (order.refundPending) {
+                    R.string.callout_customer_canceled_refunding
+                } else {
+                    R.string.callout_customer_canceled
+                },
+                time,
+            ),
             BadgeTone.NEUTRAL,
         )
         OrderStatus.STORE_CANCELED -> Callout(
