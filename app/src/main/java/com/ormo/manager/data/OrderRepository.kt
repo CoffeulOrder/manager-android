@@ -3,6 +3,7 @@ package com.ormo.manager.data
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.domain.OrderTransitions
+import com.ormo.manager.domain.RefundReason
 import com.ormo.manager.domain.RejectReason
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -18,6 +19,37 @@ sealed interface OrderAction {
 
     /** 거절. 환불은 서버가 한다. */
     data class Reject(val reason: RejectReason) : OrderAction
+
+    /** 미수령 정리. 환불하지 않는다. */
+    data object Cleanup : OrderAction
+}
+
+/** 환불하기 전에 서버에 물어본 결과 */
+sealed interface RefundCheck {
+    /** @param amount 지금 환불할 수 있는 금액(남은 전액) */
+    data class Allowed(val amount: Int) : RefundCheck
+
+    data class Blocked(val why: RefundBlock) : RefundCheck
+
+    /** 물어보지 못했다. */
+    data class Failed(val serverMessage: String? = null) : RefundCheck
+}
+
+enum class RefundBlock { PROCESSING, NEEDS_ATTENTION, ALREADY_REFUNDED, EXPIRED, UNAVAILABLE }
+
+/** @param key 같은 환불을 다시 보낼 때는 같은 값이어야 두 번 환불되지 않는다. */
+data class RefundRequest(val amount: Int, val reason: RefundReason, val memo: String, val key: String)
+
+sealed interface RefundResult {
+    data object Succeeded : RefundResult
+
+    /** 요청은 받아졌고 결제 취소가 아직 끝나지 않았다. */
+    data object Processing : RefundResult
+
+    data object NeedsAttention : RefundResult
+
+    /** @param retryable 같은 요청을 다시 보내 볼 수 있다. */
+    data class Failed(val serverMessage: String? = null, val retryable: Boolean = true) : RefundResult
 }
 
 sealed interface ActionResult {
@@ -49,6 +81,12 @@ interface OrderRepository {
 
     /** 서버에 처리를 보낸다([isRemote]일 때만). 성공하면 [orders]에 반영한 뒤 돌려준다. */
     suspend fun send(orderNo: String, action: OrderAction): ActionResult = ActionResult.Failed()
+
+    /** 환불할 수 있는지 묻는다([isRemote]일 때만). */
+    suspend fun checkRefund(orderNo: String): RefundCheck = RefundCheck.Failed()
+
+    /** 환불을 요청한다([isRemote]일 때만). 받아들여지면 [orders]에 반영한 뒤 돌려준다. */
+    suspend fun refund(orderNo: String, request: RefundRequest): RefundResult = RefundResult.Failed()
 
     /** 끝난 주문(오늘 내역)을 받아 온다. 받지 못했으면 false */
     suspend fun refreshHistory(): Boolean = true

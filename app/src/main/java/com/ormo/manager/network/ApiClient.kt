@@ -50,8 +50,9 @@ class ApiClient(
         query: Map<String, String> = emptyMap(),
         body: Any? = null,
         authorized: Boolean = true,
+        headers: Map<String, String> = emptyMap(),
     ): Result<ApiSuccess<T>> = suspendCancellableCoroutine { continuation ->
-        val call = http.newCall(request(method, path, query, body, authorized))
+        val call = http.newCall(request(method, path, query, body, authorized, headers))
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(
             object : Callback {
@@ -86,6 +87,7 @@ class ApiClient(
         query: Map<String, String>,
         body: Any?,
         authorized: Boolean,
+        headers: Map<String, String> = emptyMap(),
     ): Request {
         val url = baseUrl.newBuilder().addPathSegments(path.trimStart('/'))
         query.forEach { (name, value) -> url.addQueryParameter(name, value) }
@@ -96,6 +98,7 @@ class ApiClient(
             (body?.let(gson::toJson) ?: "").toRequestBody(JSON)
         }
         val request = Request.Builder().url(url.build()).method(method.name, content)
+        headers.forEach { (name, value) -> request.header(name, value) }
         if (authorized) {
             accessToken()?.let { request.header("Authorization", "Bearer $it") }
         }

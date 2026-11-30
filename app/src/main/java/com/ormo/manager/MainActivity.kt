@@ -15,7 +15,10 @@ import androidx.compose.runtime.remember
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ormo.manager.data.InMemorySalesSource
 import com.ormo.manager.data.UnavailableSalesSource
@@ -33,6 +36,8 @@ import com.ormo.manager.ui.SalesViewModel
 import com.ormo.manager.ui.ServiceViewModel
 import com.ormo.manager.ui.SettingsViewModel
 import com.ormo.manager.ui.theme.OrmoTheme
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 class MainActivity : ComponentActivity() {
@@ -48,6 +53,17 @@ class MainActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // 태블릿의 음량 버튼이 알림음(미디어) 음량을 조절하게 한다.
         volumeControlStream = AudioManager.STREAM_MUSIC
+        // 점검 · 필수 업데이트는 로그인 전에도, 화면이 보이는 동안 계속 묻는다.
+        (application as OrmoApplication).appStatus?.let { appStatus ->
+            lifecycleScope.launch {
+                repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    while (true) {
+                        appStatus.check()
+                        delay(appStatus.nextCheckMillis)
+                    }
+                }
+            }
+        }
         setContent {
             OrmoTheme {
                 val app = application as OrmoApplication

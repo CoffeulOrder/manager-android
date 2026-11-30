@@ -51,7 +51,7 @@ fun MaintenanceScreen(maintenance: Maintenance, modifier: Modifier = Modifier) {
             modifier = Modifier.padding(top = 20.dp),
         )
         Text(
-            stringResource(R.string.maintenance_body),
+            maintenance.message ?: stringResource(R.string.maintenance_body),
             style = OrmoType.BodyMdRegular,
             color = OrmoColors.TextSecondary,
             textAlign = TextAlign.Center,

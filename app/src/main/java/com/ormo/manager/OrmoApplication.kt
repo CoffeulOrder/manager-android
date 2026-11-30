@@ -14,14 +14,25 @@ import com.ormo.manager.network.ApiClient
 import com.ormo.manager.network.ServerConfig
 import com.ormo.manager.network.defaultHttpClient
 import com.ormo.manager.service.InMemoryServiceStatusSource
+import com.ormo.manager.service.ServerAppStatus
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 /** 화면이 다시 만들어져도 하나만 있어야 하는 것을 여기서 만든다. */
 class OrmoApplication : Application() {
 
-    /** 점검 · 로그인 만료 · 업데이트 상태. 백엔드를 붙일 때 서버가 알려주는 구현으로 바꾼다. */
+    /** 점검 · 로그인 만료 · 업데이트 상태 */
     val serviceStatus = InMemoryServiceStatusSource()
+
+    /** 점검과 필수 업데이트를 서버에 묻는다. 서버를 쓰지 않으면 null */
+    val appStatus: ServerAppStatus? by lazy {
+        if (ServerConfig.USE_SERVER) {
+            val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+            ServerAppStatus(ApiClient(baseUrl), version, serviceStatus)
+        } else {
+            null
+        }
+    }
 
     private val baseUrl: HttpUrl by lazy { ServerConfig.BASE_URL.toHttpUrl() }
 

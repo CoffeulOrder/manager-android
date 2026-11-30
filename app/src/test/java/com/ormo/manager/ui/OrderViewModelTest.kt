@@ -5,6 +5,10 @@ import com.ormo.manager.data.InMemoryMenuRepository
 import com.ormo.manager.data.InMemoryOrderRepository
 import com.ormo.manager.data.OrderAction
 import com.ormo.manager.data.OrderRepository
+import com.ormo.manager.data.RefundBlock
+import com.ormo.manager.data.RefundCheck
+import com.ormo.manager.data.RefundRequest
+import com.ormo.manager.data.RefundResult
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.data.TransitionResult
@@ -330,6 +334,19 @@ class OrderViewModelTest {
         var gate: CompletableDeferred<Unit>? = null
 
         var amount: Int? = null
+        var refundCheck: RefundCheck = RefundCheck.Allowed(4_000)
+        val refundAnswers = ArrayDeque<RefundResult>()
+        val refunds = mutableListOf<RefundRequest>()
+
+        override suspend fun checkRefund(orderNo: String): RefundCheck {
+            gate?.await()
+            return refundCheck
+        }
+
+        override suspend fun refund(orderNo: String, request: RefundRequest): RefundResult {
+            refunds += request
+            return refundAnswers.removeFirstOrNull() ?: RefundResult.Processing
+        }
         var historyLoads = 0
         val details = mutableListOf<String>()
 
@@ -363,6 +380,7 @@ class OrderViewModelTest {
                 action == OrderAction.Accept -> OrderStatus.ACCEPTED
                 action == OrderAction.Ready -> OrderStatus.READY
                 action is OrderAction.Reject -> OrderStatus.REJECTED
+                action == OrderAction.Cleanup -> OrderStatus.NO_SHOW
                 else -> OrderStatus.COMPLETED
             }
             server = server.map { if (it.orderNo == orderNo) it.copy(status = to) else it }
@@ -427,7 +445,7 @@ class OrderViewModelTest {
     }
 
     @Test
-    fun serverOrders_actionsAreNotPretended() = runTest {
+    fun serverTestButtons_doNothing() = runTest {
         val orders = RemoteOrders(
             listOf(
                 order("a"),
@@ -440,12 +458,95 @@ class OrderViewModelTest {
         val events = collectEvents(vm)
         vm.reload()
 
+        vm.addTestOrder()
+        vm.cancelByCustomerForTest()
+
+        assertTrue(events.isEmpty())
+        assertEquals(1, vm.uiState.value.pending.size)
+        assertTrue(orders.sent.isEmpty())
+    }
+
+    private fun completed() = order("d", status = OrderStatus.COMPLETED)
+
+    @Test
+    fun serverRefund_asksFirst_thenSendsTheRemainingAmountOnce() = runTest {
+        val orders = RemoteOrders(listOf(completed()))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.gate = CompletableDeferred()
+
+        vm.onRefundClick("d")
+        vm.onRefundClick("d")
+        assertNull("답이 오기 전에는 창을 열지 않는다", vm.uiState.value.dialog)
+        orders.gate!!.complete(Unit)
+        assertEquals(4_000, (vm.uiState.value.dialog as OrderDialog.Refund).order.totalPrice)
+        vm.onRefundConfirm(RefundReason.OTHER, "컵이 깨졌어요")
+
+        val sent = orders.refunds.single()
+        assertEquals(4_000, sent.amount)
+        assertEquals("컵이 깨졌어요", sent.memo)
+        assertTrue(sent.key.length in 1..64)
+        assertEquals(listOf<OrderEvent>(OrderEvent.RefundProcessing(PICKUP_NO, 4_000)), events)
+        assertTrue("서버 주문의 결제 취소는 앱이 부르지 않는다", gateway.calls.isEmpty())
+    }
+
+    @Test
+    fun serverRefund_retryKeepsTheSameKey() = runTest {
+        val orders = RemoteOrders(listOf(completed()))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.refundAnswers += RefundResult.Failed()
+        orders.refundAnswers += RefundResult.Succeeded
+        vm.onRefundClick("d")
+        vm.onRefundConfirm(RefundReason.HYGIENE)
+
+        vm.retry("d")
+
+        assertEquals(2, orders.refunds.size)
+        assertEquals(orders.refunds[0], orders.refunds[1])
+        assertEquals(OrderEvent.Refunded(PICKUP_NO, 4_000), events.last())
+    }
+
+    @Test
+    fun serverRefund_finalFailureHasNoRetry_andBlockedSaysWhy() = runTest {
+        val orders = RemoteOrders(listOf(completed()))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.refundAnswers += RefundResult.Failed("기간이 지났어요.", retryable = false)
+        vm.onRefundClick("d")
+        vm.onRefundConfirm(RefundReason.HYGIENE)
+        vm.retry("d")
+        assertEquals(1, orders.refunds.size)
+        assertEquals(
+            listOf<OrderEvent>(OrderEvent.OrderActionFailed("d", PICKUP_NO, "기간이 지났어요.", retryable = false)),
+            events,
+        )
+
+        orders.refundCheck = RefundCheck.Blocked(RefundBlock.EXPIRED)
         vm.onRefundClick("d")
 
-        assertEquals(listOf<OrderEvent>(OrderEvent.NotConnectedYet), events)
         assertNull(vm.uiState.value.dialog)
-        assertTrue(gateway.calls.isEmpty())
-        assertTrue(orders.sent.isEmpty())
+        assertEquals(OrderEvent.RefundBlocked(RefundBlock.EXPIRED), events.last())
+    }
+
+    @Test
+    fun serverNoShow_isSentAfterTwentyMinutes() = runTest {
+        val orders = RemoteOrders(listOf(order("c", status = OrderStatus.READY, readyAt = START)))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        vm.onNoShowClick("c")
+        assertNull(vm.uiState.value.dialog)
+
+        now = START + NO_SHOW_MILLIS
+        vm.onNoShowClick("c")
+        vm.onNoShowConfirm()
+
+        assertEquals(listOf("c Cleanup"), orders.sent)
+        assertEquals(listOf<OrderEvent>(OrderEvent.NoShowed(PICKUP_NO)), events)
     }
 
     @Test

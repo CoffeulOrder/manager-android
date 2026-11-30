@@ -43,6 +43,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.ormo.manager.R
+import com.ormo.manager.data.RefundBlock
 import com.ormo.manager.network.ServerConfig
 import com.ormo.manager.data.LocalMenuPhotoStore
 import com.ormo.manager.domain.BusinessInfo
@@ -296,12 +297,33 @@ fun ManagerScreen(
                 )
                 is OrderEvent.BlockedOffline -> showOfflineBlocked(event.forOrders)
                 OrderEvent.Reconnected -> showSnack(resources.getString(R.string.snackbar_reconnected))
-                OrderEvent.NotConnectedYet ->
-                    showSnack(resources.getString(R.string.snackbar_not_connected), critical = true)
+                is OrderEvent.RefundProcessing -> showSnack(
+                    resources.getString(
+                        R.string.snackbar_refund_processing,
+                        event.pickupNo,
+                        formatWon(event.amount),
+                    ),
+                )
+                is OrderEvent.RefundNeedsAttention -> showSnack(
+                    resources.getString(R.string.snackbar_refund_attention, event.pickupNo),
+                    critical = true,
+                )
+                is OrderEvent.RefundBlocked -> showSnack(
+                    resources.getString(
+                        when (event.why) {
+                            RefundBlock.PROCESSING -> R.string.snackbar_refund_in_progress
+                            RefundBlock.NEEDS_ATTENTION -> R.string.snackbar_refund_check_needed
+                            RefundBlock.ALREADY_REFUNDED -> R.string.snackbar_refund_already
+                            RefundBlock.EXPIRED -> R.string.snackbar_refund_expired
+                            RefundBlock.UNAVAILABLE -> R.string.snackbar_refund_unavailable
+                        },
+                    ),
+                    critical = true,
+                )
                 is OrderEvent.OrderActionFailed -> showSnack(
                     event.serverMessage ?: resources.getString(R.string.snackbar_payment_failed, event.pickupNo),
                     critical = true,
-                    retryOrderNo = event.orderNo,
+                    retryOrderNo = event.orderNo.takeIf { event.retryable },
                 )
                 is OrderEvent.StoreChangeFailed -> showSnack(
                     event.serverMessage ?: resources.getString(R.string.snackbar_store_failed),
@@ -368,8 +390,10 @@ fun ManagerScreen(
             bottomBar = {
                 // 테스트 주문 버튼은 개발(debug) 빌드에만 보인다.
                 val debuggable = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
-                val addTestOrder: (() -> Unit)? = if (debuggable) viewModel::addTestOrder else null
-                val testCancel: ((Boolean) -> Unit)? = if (debuggable) {
+                // 서버 주문에는 예시 주문을 넣거나 취소할 수 없다.
+                val localOrders = debuggable && !ServerConfig.USE_SERVER
+                val addTestOrder: (() -> Unit)? = if (localOrders) viewModel::addTestOrder else null
+                val testCancel: ((Boolean) -> Unit)? = if (localOrders) {
                     { delayed -> viewModel.cancelByCustomerForTest(if (delayed) 5_000L else 0L) }
                 } else {
                     null

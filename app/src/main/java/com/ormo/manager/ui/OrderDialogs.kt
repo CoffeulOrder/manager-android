@@ -284,16 +284,16 @@ private fun CustomerPreview(reason: RejectReason, amount: String) {
 @Composable
 fun RefundDialog(
     order: Order,
-    onConfirm: (RefundReason) -> Unit,
+    onConfirm: (RefundReason, String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var reason by rememberSaveable { mutableStateOf(RefundReason.WRONG_DRINK) }
-    // 메모는 고객 알림용이다. 서버 연동 전이라 보내지 않는다.
+    // 고객에게 보내는 메모. "기타"는 이 글이 환불 사유다.
     var memo by rememberSaveable { mutableStateOf("") }
     val time = formatClock(order.closedAt ?: order.updatedAt)
     // Figma: "13:30 미수령 정리 · 아이스티 ×1" (옵션은 적지 않는다)
-    val first = order.lines.first()
-    val firstMenu = stringResource(R.string.menu_line, first.name, first.qty)
+    val first = order.lines.firstOrNull()
+    val firstMenu = first?.let { stringResource(R.string.menu_line, it.name, it.qty) }.orEmpty()
     val menu = if (order.lines.size > 1) {
         stringResource(R.string.menu_summary_more, firstMenu, order.lines.size - 1)
     } else {
@@ -309,7 +309,7 @@ fun RefundDialog(
         ),
         confirmText = stringResource(R.string.dialog_refund_confirm, formatWon(order.totalPrice)),
         confirmEnabled = reason != RefundReason.OTHER || memo.isNotBlank(),
-        onConfirm = { onConfirm(reason) },
+        onConfirm = { onConfirm(reason, memo) },
         onDismiss = onDismiss,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
