@@ -26,6 +26,9 @@ sealed interface ActionResult {
     /** 그 사이 고객이 취소했다. [OrderRepository.orders]에도 반영돼 있다. */
     data object CanceledByCustomer : ActionResult
 
+    /** 그 사이 서버가 자동으로 취소했다. [OrderRepository.orders]에도 반영돼 있다. */
+    data object AutoCanceled : ActionResult
+
     /** @param serverMessage 서버가 알려준 이유를 그대로 보여줄 때만 */
     data class Failed(val serverMessage: String? = null) : ActionResult
 }
@@ -46,6 +49,12 @@ interface OrderRepository {
 
     /** 서버에 처리를 보낸다([isRemote]일 때만). 성공하면 [orders]에 반영한 뒤 돌려준다. */
     suspend fun send(orderNo: String, action: OrderAction): ActionResult = ActionResult.Failed()
+
+    /** 끝난 주문(오늘 내역)을 받아 온다. 받지 못했으면 false */
+    suspend fun refreshHistory(): Boolean = true
+
+    /** 끝난 주문의 환불이 끝났는지 확인해 [orders]에 반영한다. */
+    suspend fun loadDetail(orderNo: String) {}
 
     /** 아직 모르는 주문 금액을 받아 [orders]에 채운다. 못 받으면 그대로 둔다. */
     suspend fun loadAmount(orderNo: String) {}

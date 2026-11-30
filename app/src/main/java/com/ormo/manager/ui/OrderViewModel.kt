@@ -197,6 +197,8 @@ class OrderViewModel(
     private var nextBoardPoll = 0L
     private var pollingBoard = false
     private var lastBoardSuccess = 0L
+    private var nextHistoryPoll = 0L
+    private var loadingHistory = false
 
     /** 서버가 한동안 주문 목록을 주지 않았다. 화면의 주문이 지금 것이 아닐 수 있다. */
     private val boardStale = MutableStateFlow(false)
@@ -258,12 +260,13 @@ class OrderViewModel(
                     unseen.value = unseen.value + arrived
                 }
                 // 처리를 보내는 중인 주문은 답을 받은 곳에서 창으로 알린다.
-                val canceled = orders.filter {
-                    it.status == OrderStatus.CUSTOMER_CANCELED && it.orderNo in waitingOrderNos &&
-                        it.orderNo !in sending
-                }
+                val ended = orders.filter { it.orderNo in waitingOrderNos && it.orderNo !in sending }
                 waitingOrderNos = requestedNos(orders)
-                canceled.forEach(::onCanceledByCustomer)
+                ended.filter { it.status == OrderStatus.CUSTOMER_CANCELED }.forEach(::onCanceledByCustomer)
+                // 앱 안의 자동 취소는 처리한 곳에서 알린다. 서버의 것은 여기서 알린다.
+                if (repository.isRemote) {
+                    ended.filter { it.status == OrderStatus.AUTO_CANCELED }.forEach(::onAutoCanceledByServer)
+                }
             }
         }
     }
@@ -345,6 +348,8 @@ class OrderViewModel(
             firstLoad = false
             onBoardReceived()
             slowness.cancel()
+            // 내역은 보드를 연 뒤에 받는다.
+            refreshHistory()
             val wasSlow = load.value == BoardLoad.SLOW
             load.value = BoardLoad.DONE
             if (wasSlow && connected.value) emit(OrderEvent.Reconnected)
@@ -394,6 +399,36 @@ class OrderViewModel(
         viewModelScope.launch {
             delay(CANCELED_CARD_MILLIS)
             leaving.value = leaving.value - order.orderNo
+        }
+    }
+
+    private fun onAutoCanceledByServer(order: Order) {
+        markSeen(order.orderNo)
+        val open = dialog.value
+        if (open is OrderDialog.Reject && open.order.orderNo == order.orderNo) {
+            dialog.value = OrderDialog.Expired(order)
+        }
+        emit(OrderEvent.AutoCanceled(order.pickupNo))
+    }
+
+    // ---- 오늘 내역 (서버) ------------------------------------------------------------------
+
+    /** 오늘 내역 탭을 열었다. */
+    fun onHistoryOpened() = refreshHistory()
+
+    /** 내역에서 주문을 골랐다. 환불이 끝났는지 모르면 확인한다. */
+    fun onHistorySelected(orderNo: String) {
+        if (!repository.isRemote || repository.get(orderNo)?.refundPending != true) return
+        viewModelScope.launch { repository.loadDetail(orderNo) }
+    }
+
+    private fun refreshHistory() {
+        if (!repository.isRemote || loadingHistory || underMaintenance || !connected.value) return
+        loadingHistory = true
+        nextHistoryPoll = clock() + HISTORY_POLL_MILLIS
+        viewModelScope.launch {
+            repository.refreshHistory()
+            loadingHistory = false
         }
     }
 
@@ -652,7 +687,7 @@ class OrderViewModel(
         if (showIfCanceledByCustomer(orderNo)) return
         val order = repository.get(orderNo) ?: return
         if (repository.isRemote) {
-            // 서버에 자동 취소가 없어(B3) 10분이 지났어도 수락을 보낸다.
+            // 시간이 지났어도 수락을 보낸다. 서버가 이미 취소했으면 서버가 알려준다.
             if (order.status == OrderStatus.REQUESTED) {
                 send(order, OrderAction.Accept) { emit(OrderEvent.Accepted(order.pickupNo)) }
             }
@@ -712,7 +747,7 @@ class OrderViewModel(
         )
     }
 
-    /** 화면에서 1초마다 부른다. 10분이 지난 접수 대기를 자동 취소하고, 2분 전에 한 번 알린다. */
+    /** 화면에서 1초마다 부른다. 5분이 지난 접수 대기를 자동 취소하고, 2분 전에 한 번 알린다. */
     fun onTick() {
         if (underMaintenance) return
         // 끊겨 있으면 자동으로 열거나 취소(환불)하지 않는다. 남은 시간 알림은 그대로 울린다.
@@ -731,6 +766,7 @@ class OrderViewModel(
         if (!connected.value) return
         syncStoreIfDue()
         pollBoardIfDue()
+        if (clock() >= nextHistoryPoll) refreshHistory()
         // 서버 주문의 자동 취소와 환불은 서버가 한다(B3). 앱에서 취소한 것처럼 바꾸지 않는다.
         if (repository.isRemote) return
 
@@ -793,9 +829,16 @@ class OrderViewModel(
             result = repository.send(orderNo, remaining.first())
             if (result == ActionResult.Done) remaining = remaining.drop(1)
         }
-        val canceled = repository.get(orderNo)?.takeIf { it.status == OrderStatus.CUSTOMER_CANCELED }
-        val failed = if (canceled == null) result as? ActionResult.Failed else null
+        val current = repository.get(orderNo)
+        val canceled = current?.takeIf { it.status == OrderStatus.CUSTOMER_CANCELED }
+        val expired = current?.takeIf { it.status == OrderStatus.AUTO_CANCELED }
+        val failed = if (canceled == null && expired == null) result as? ActionResult.Failed else null
         when {
+            expired != null -> {
+                waitingOrderNos = waitingOrderNos - orderNo
+                failedRequests.remove(orderNo)
+                dialog.value = OrderDialog.Expired(expired)
+            }
             canceled != null -> {
                 // 고객이 먼저 취소했다(F9). 알림 대신 창으로 알린다.
                 waitingOrderNos = waitingOrderNos - orderNo
@@ -1070,6 +1113,7 @@ class OrderViewModel(
         const val LOAD_RETRY_MILLIS = 3_000L
         const val BOARD_POLL_MILLIS = 3_000L
         const val BOARD_STALE_MILLIS = 15_000L
+        const val HISTORY_POLL_MILLIS = 60_000L
         const val AUTO_REOPEN_RETRY_MILLIS = 10_000L
         private const val SKELETON_AFTER_MILLIS = 1_000L
         private const val SLOW_AFTER_MILLIS = 10_000L

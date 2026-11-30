@@ -12,7 +12,7 @@ import com.ormo.manager.domain.OrderStatus.REQUESTED
 import com.ormo.manager.domain.OrderStatus.STORE_CANCELED
 
 /** 접수 대기로 이 시간이 지나면 자동 취소(전액 환불)한다. */
-const val AUTO_CANCEL_MILLIS = 10 * 60_000L
+const val AUTO_CANCEL_MILLIS = 5 * 60_000L
 
 /** 픽업 대기로 이 시간이 지나면 [정리하기]가 나타난다. */
 const val NO_SHOW_MILLIS = 20 * 60_000L

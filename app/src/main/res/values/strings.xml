@@ -90,7 +90,8 @@
     <string name="callout_rejected_refunding">%1$s에 거절했어요. 사유: %2$s\n결제 금액 %3$s은 환불을 처리하고 있어요</string>
     <string name="callout_customer_canceled_refunding">%1$s에 고객이 주문을 취소했어요\n결제 금액은 환불을 처리하고 있어요</string>
     <string name="callout_sold_out">%1$s를 오늘만 품절로 바꿨어요</string>
-    <string name="callout_auto_canceled">10분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 고객에게 전액 환불됐어요</string>
+    <string name="callout_auto_canceled">5분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 고객에게 전액 환불됐어요</string>
+    <string name="callout_auto_canceled_refunding">5분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 환불을 처리하고 있어요</string>
     <string name="callout_customer_canceled">%1$s에 고객이 주문을 취소했어요\n결제 금액은 고객에게 전액 환불됐어요</string>
     <string name="callout_store_canceled">관리자 웹에서 %1$s에 취소했어요. 사유: 기타\n결제 금액은 고객에게 전액 환불됐어요</string>
     <string name="callout_no_show">%1$s에 주문을 정리했어요. 고객에게는 ‘픽업 예정 시간이 지났어요’로 표시돼요.</string>

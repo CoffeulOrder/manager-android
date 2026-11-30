@@ -330,6 +330,17 @@ class OrderViewModelTest {
         var gate: CompletableDeferred<Unit>? = null
 
         var amount: Int? = null
+        var historyLoads = 0
+        val details = mutableListOf<String>()
+
+        override suspend fun refreshHistory(): Boolean {
+            historyLoads += 1
+            return true
+        }
+
+        override suspend fun loadDetail(orderNo: String) {
+            details += orderNo
+        }
 
         override suspend fun loadAmount(orderNo: String) {
             gate?.await()
@@ -346,6 +357,7 @@ class OrderViewModelTest {
             gate?.await()
             val answer = answers.removeFirstOrNull() ?: ActionResult.Done
             val to = when {
+                answer == ActionResult.AutoCanceled -> OrderStatus.AUTO_CANCELED
                 answer == ActionResult.CanceledByCustomer -> OrderStatus.CUSTOMER_CANCELED
                 answer != ActionResult.Done -> return answer
                 action == OrderAction.Accept -> OrderStatus.ACCEPTED
@@ -452,7 +464,7 @@ class OrderViewModelTest {
 
         assertEquals(1, vm.uiState.value.preparing.size)
         assertEquals(listOf<OrderEvent>(OrderEvent.Accepted(PICKUP_NO)), events)
-        assertNull("10분이 지났어도 만료 창을 띄우지 않는다", vm.uiState.value.dialog)
+        assertNull("시간이 지났어도 만료 창을 띄우지 않는다", vm.uiState.value.dialog)
     }
 
     @Test
@@ -604,6 +616,71 @@ class OrderViewModelTest {
 
         assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
         assertEquals(StoreDialog.CloseWithPending(1), vm.uiState.value.storeDialog)
+    }
+
+    @Test
+    fun serverHistory_isLoadedAfterTheBoard_onOpen_andEveryMinute() = runTest {
+        val orders = RemoteOrders()
+        val vm = remoteViewModel(orders)
+        vm.reload()
+        assertEquals(1, orders.historyLoads)
+        vm.onHistoryOpened()
+        assertEquals(2, orders.historyLoads)
+
+        now += OrderViewModel.HISTORY_POLL_MILLIS - 1
+        vm.onTick()
+        assertEquals(2, orders.historyLoads)
+        now += 1
+        vm.onTick()
+        assertEquals(3, orders.historyLoads)
+    }
+
+    @Test
+    fun serverHistory_selectionChecksOnlyUnconfirmedRefunds() = runTest {
+        val orders = RemoteOrders(
+            listOf(
+                order("a", status = OrderStatus.REJECTED).copy(refundPending = true),
+                order("b", status = OrderStatus.COMPLETED),
+            ),
+        )
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onHistorySelected("a")
+        vm.onHistorySelected("b")
+
+        assertEquals(listOf("a"), orders.details)
+    }
+
+    @Test
+    fun serverAutoCancel_isAnnounced_andExplainsAnOpenDialog() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        vm.onRejectClick("a")
+
+        orders.server = listOf(order("a", status = OrderStatus.AUTO_CANCELED))
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+
+        assertTrue(vm.uiState.value.dialog is OrderDialog.Expired)
+        assertEquals(listOf<OrderEvent>(OrderEvent.AutoCanceled(PICKUP_NO)), events)
+        assertTrue(gateway.calls.isEmpty())
+    }
+
+    @Test
+    fun serverAccept_ofAnAutoCanceledOrder_showsTheDialogOnly() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.answers += ActionResult.AutoCanceled
+
+        vm.onAccept("a")
+
+        assertTrue(vm.uiState.value.dialog is OrderDialog.Expired)
+        assertTrue(events.isEmpty())
     }
 
     private fun unpriced(no: String) = order(no, total = 0)
