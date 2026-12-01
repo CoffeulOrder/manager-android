@@ -61,6 +61,12 @@ sealed interface ActionResult {
     /** 그 사이 서버가 자동으로 취소했다. [OrderRepository.orders]에도 반영돼 있다. */
     data object AutoCanceled : ActionResult
 
+    /** 다른 기기에서 먼저 거절했다. [OrderRepository.orders]에도 반영돼 있다. */
+    data object RejectedByStore : ActionResult
+
+    /** 접수 기한이 지났고 서버 자동취소 처리를 기다린다. */
+    data object RequestExpired : ActionResult
+
     /** @param serverMessage 서버가 알려준 이유를 그대로 보여줄 때만 */
     data class Failed(val serverMessage: String? = null) : ActionResult
 }

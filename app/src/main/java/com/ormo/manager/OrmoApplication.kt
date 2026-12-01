@@ -8,6 +8,7 @@ import com.ormo.manager.auth.ServerAuthGateway
 import com.ormo.manager.auth.SessionManager
 import com.ormo.manager.data.MenuGateway
 import com.ormo.manager.data.OrderRepository
+import com.ormo.manager.data.PickupHoldGateway
 import com.ormo.manager.data.ServerMenuRepository
 import com.ormo.manager.data.ServerOrderRepository
 import com.ormo.manager.data.ServerStoreGateway
@@ -58,6 +59,14 @@ class OrmoApplication : Application() {
     val storeGateway: StoreGateway? by lazy {
         if (ServerConfig.USE_SERVER) {
             ServerStoreGateway(signedInApi, storeId = { sessions.session?.storeId })
+        } else {
+            null
+        }
+    }
+
+    val pickupHoldGateway: PickupHoldGateway? by lazy {
+        if (ServerConfig.USE_SERVER) {
+            PickupHoldGateway(signedInApi, storeId = { sessions.session?.storeId })
         } else {
             null
         }

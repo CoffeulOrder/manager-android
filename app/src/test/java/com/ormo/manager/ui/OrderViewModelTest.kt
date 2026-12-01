@@ -379,6 +379,7 @@ class OrderViewModelTest {
             val to = when {
                 answer == ActionResult.AutoCanceled -> OrderStatus.AUTO_CANCELED
                 answer == ActionResult.CanceledByCustomer -> OrderStatus.CUSTOMER_CANCELED
+                answer == ActionResult.RejectedByStore -> OrderStatus.REJECTED
                 answer != ActionResult.Done -> return answer
                 action == OrderAction.Accept -> OrderStatus.ACCEPTED
                 action == OrderAction.Ready -> OrderStatus.READY
@@ -554,7 +555,7 @@ class OrderViewModelTest {
 
     @Test
     fun serverAccept_movesTheCardOnlyAfterTheAnswer_andIsSentOnce() = runTest {
-        val orders = RemoteOrders(listOf(order("a", createdAt = START - AUTO_CANCEL_MILLIS)))
+        val orders = RemoteOrders(listOf(order("a", createdAt = START - AUTO_CANCEL_MILLIS + 1)))
         val vm = remoteViewModel(orders)
         val events = collectEvents(vm)
         vm.reload()
@@ -568,7 +569,68 @@ class OrderViewModelTest {
 
         assertEquals(1, vm.uiState.value.preparing.size)
         assertEquals(listOf<OrderEvent>(OrderEvent.Accepted(PICKUP_NO)), events)
-        assertNull("시간이 지났어도 만료 창을 띄우지 않는다", vm.uiState.value.dialog)
+        assertNull(vm.uiState.value.dialog)
+    }
+
+    @Test
+    fun serverRequest_atThreeMinutesBlocksBothActionsUntilServerChangesState() = runTest {
+        val orders = RemoteOrders(listOf(order("a"), order("b")))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+        now = START + 179_999L
+        vm.onRejectClick("b")
+        assertTrue(vm.uiState.value.dialog is OrderDialog.Reject)
+
+        now += 1
+        vm.onRejectConfirm(RejectReason.OVERLOAD)
+        vm.onAccept("a")
+        assertTrue(orders.sent.isEmpty())
+        assertTrue(gateway.calls.isEmpty())
+        assertEquals(OrderStatus.REQUESTED, vm.status("a"))
+        assertEquals(OrderStatus.REQUESTED, vm.status("b"))
+
+        val before = orders.refreshes
+        vm.onTick()
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+        assertEquals(before + 2, orders.refreshes)
+        assertEquals(OrderStatus.REQUESTED, vm.status("a"))
+
+        orders.server = listOf(order("a", status = OrderStatus.AUTO_CANCELED), order("b"))
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+        assertEquals(OrderStatus.AUTO_CANCELED, vm.status("a"))
+    }
+
+    @Test
+    fun serverAlreadyRejected_doesNotTreatOurActionAsSuccessful() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        val events = collectEvents(vm)
+        vm.reload()
+        orders.answers += ActionResult.RejectedByStore
+        vm.onAccept("a")
+
+        assertEquals(OrderStatus.REJECTED, vm.status("a"))
+        assertEquals(listOf<OrderEvent>(OrderEvent.RejectedElsewhere(PICKUP_NO)), events)
+    }
+
+    @Test
+    fun serverCleanup_usesTheOrderDeadlineInsteadOfTheDefaultDuration() = runTest {
+        val ready = order("a", status = OrderStatus.READY, readyAt = START)
+            .copy(cleanupAvailableAt = START + 5 * 60_000L)
+        val orders = RemoteOrders(listOf(ready))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        now = START + 299_999L
+        vm.onNoShowClick("a")
+        assertNull(vm.uiState.value.dialog)
+
+        now += 1
+        vm.onNoShowClick("a")
+        vm.onNoShowConfirm()
+        assertEquals(listOf("a Cleanup"), orders.sent)
     }
 
     @Test
@@ -986,7 +1048,7 @@ class OrderViewModelTest {
     // ---- 자동 취소 ----
 
     @Test
-    fun tick_autoCancelsOnlyAfterTenMinutes_withFullRefund() = runTest {
+    fun tick_autoCancelsOnlyAfterThreeMinutes_withFullRefund() = runTest {
         val vm = viewModel(order("A", total = 4_000))
         val events = collectEvents(vm)
 

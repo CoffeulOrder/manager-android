@@ -54,7 +54,10 @@ class ServerOrderRepositoryTest {
            "items":[{"menuName":"아메리카노","options":["ICE","샷 추가"],"quantity":2}],"requestMemo":null}"""
 
     private fun board(vararg items: String) =
-        respond("""{"serverTime":"2026-11-29T12:00:00+09:00","orders":[${items.joinToString(",")}]}""")
+        boardAt("2026-11-29T12:00:00+09:00", *items)
+
+    private fun boardAt(serverTime: String, vararg items: String) =
+        respond("""{"serverTime":"$serverTime","orders":[${items.joinToString(",")}]}""")
 
     private fun history(vararg items: String) =
         respond("""{"businessDate":"2026-11-29","summary":{},"orders":[${items.joinToString(",")}]}""")
@@ -97,6 +100,29 @@ class ServerOrderRepositoryTest {
         refresh()
 
         assertEquals(first, repository.get("1")!!.createdAt)
+    }
+
+    @Test
+    fun reconnect_rebuildsDeadlinesFromServerTimeAndRestoresMissingTimes() {
+        board("""{"orderId":1,"status":"REQUESTED"}""", """{"orderId":2,"status":"READY"}""")
+        assertTrue(refresh())
+        assertNull(repository.get("1")!!.requestDeadlineAt)
+        assertNull(repository.get("2")!!.readyAt)
+        respond("null", status = 500, code = "C006")
+        assertFalse(refresh())
+
+        now = millis("2026-11-29T12:14:00+09:00")
+        boardAt(
+            "2026-11-29T12:10:00+09:00",
+            """{"orderId":1,"status":"REQUESTED","placedAt":"2026-11-29T12:07:00+09:00"}""",
+            """{"orderId":2,"status":"READY","placedAt":"2026-11-29T11:46:00+09:00",
+               "readyAt":"2026-11-29T11:50:00+09:00","cleanupAvailableAt":"2026-11-29T12:05:00+09:00"}""",
+        )
+        assertTrue(refresh())
+        assertEquals(now - 180_000L, repository.get("1")!!.createdAt)
+        assertEquals(now, repository.get("1")!!.requestDeadlineAt)
+        assertEquals(now - 1_200_000L, repository.get("2")!!.readyAt)
+        assertEquals(now - 300_000L, repository.get("2")!!.cleanupAvailableAt)
     }
 
     @Test
@@ -267,13 +293,40 @@ class ServerOrderRepositoryTest {
     }
 
     @Test
+    fun serverTerminalConflicts_applyTheActualState() {
+        board(item(1, "REQUESTED"), item(2, "REQUESTED"))
+        refresh()
+        invalid("REJECTED")
+        invalid("AUTO_CANCELED")
+
+        assertEquals(ActionResult.RejectedByStore, send("1", OrderAction.Accept))
+        assertEquals(ActionResult.AutoCanceled, send("2", OrderAction.Reject(RejectReason.OVERLOAD)))
+        assertEquals(OrderStatus.REJECTED, statusOf("1"))
+        assertEquals(OrderStatus.AUTO_CANCELED, statusOf("2"))
+        assertEquals(listOf("1/accept", "2/reject"), sentPaths())
+    }
+
+    @Test
+    fun expiredRequestConflict_keepsRequestedUntilServerCancels() {
+        board("""{"orderId":1,"status":"REQUESTED","placedAt":"2026-11-29T11:58:00+09:00"}""")
+        refresh()
+        server.enqueue(MockResponse().setResponseCode(409).setBody(
+            """{"code":"OD006","data":{"currentStatus":"REQUESTED","requestDeadlineAt":"2026-11-29T12:01:00+09:00"}}""",
+        ))
+
+        assertEquals(ActionResult.RequestExpired, send("1", OrderAction.Accept))
+        assertEquals(OrderStatus.REQUESTED, statusOf("1"))
+        assertEquals(now, repository.get("1")!!.requestDeadlineAt)
+    }
+
+    @Test
     fun failures_keepTheStatus_andOnlyBusyOrConflictShowTheServerText() {
         board(item(1, "REQUESTED"))
         refresh()
 
         respond("null", status = 500, code = "C006")
         assertEquals(ActionResult.Failed(null), send("1", OrderAction.Accept))
-        invalid("REJECTED")
+        invalid("ACCEPTED")
         assertEquals(ActionResult.Failed(null), send("1", OrderAction.Accept))
         for (code in listOf("C005" to 429, "C007" to 409)) {
             server.enqueue(
