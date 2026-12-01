@@ -1,7 +1,9 @@
 package com.ormo.manager.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,6 +38,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringArrayResource
@@ -106,6 +111,8 @@ fun SalesScreen(
         SalesPeriod.WEEK -> weekOf(anchor)
         SalesPeriod.MONTH -> daysOf(YearMonth.from(anchor))
     }
+    // 누른 막대. 날짜를 옮기거나 일간 · 주간 · 월간(그래프 · 달력)을 바꾸면 풀린다.
+    val barSelection = remember(period, dates, monthView) { mutableStateOf<Int?>(null) }
     // 매출 화면에 들어오거나 기간을 바꿀 때마다 불러온다.
     LaunchedEffect(period, anchor, today) { onLoad(dates, today) }
     // 다른 기간의 값은 보여주지 않는다. 오늘은 앱 안의 주문으로 계산한다.
@@ -207,20 +214,32 @@ fun SalesScreen(
                 Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .padding(bottom = cardBottomInset(bottomInset)),
+                    .padding(bottom = cardBottomInset(bottomInset))
+                    // 차트의 빈 곳을 누르면 선택을 푼다.
+                    .pointerInput(barSelection) { detectTapGestures { barSelection.value = null } },
             ) {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(16.dp),
                     modifier = Modifier.padding(horizontal = 24.dp, vertical = 20.dp),
                 ) {
                     ChartHeader(period, monthView, onMonthViewChange)
+                    val weekdays = stringArrayResource(R.array.weekdays_from_monday)
+                    // 화면 읽기에서 쓰는 날짜 이름
+                    val dayNames = dates.map {
+                        stringResource(R.string.sales_date_day, it.monthValue, it.dayOfMonth, weekdays[it.dayOfWeek.value - 1])
+                    }
+                    val select = { index: Int? -> barSelection.value = index }
                     when (period) {
-                        SalesPeriod.DAY -> HourlyChart(days.single())
+                        SalesPeriod.DAY -> HourlyChart(days.single(), barSelection.value, select)
                         SalesPeriod.WEEK -> BarChart(
                             values = days.map { it.total },
-                            labels = stringArrayResource(R.array.weekdays_from_monday).toList(),
+                            labels = weekdays.toList(),
                             barWidth = 77.dp,
-                            onBarClick = { openDay(dates[it]) },
+                            selected = barSelection.value,
+                            onSelect = select,
+                            onOpen = { openDay(dates[it]) },
+                            names = dayNames,
+                            selectable = { !dates[it].isAfter(today) },
                         )
                         SalesPeriod.MONTH -> if (monthView == MonthView.GRAPH) {
                             BarChart(
@@ -232,7 +251,11 @@ fun SalesScreen(
                                     if (day == 1 || last || (day % 5 == 0 && day <= dates.size - 3)) "$day" else ""
                                 },
                                 barWidth = 12.dp,
-                                onBarClick = { openDay(dates[it]) },
+                                selected = barSelection.value,
+                                onSelect = select,
+                                onOpen = { openDay(dates[it]) },
+                                names = dayNames,
+                                selectable = { !dates[it].isAfter(today) },
                             )
                         } else {
                             Calendar(days, onDayClick = ::openDay)
@@ -392,33 +415,43 @@ private fun ChartHeader(period: SalesPeriod, monthView: MonthView, onMonthViewCh
 
 /** 영업 시간(8~18시)을 기본으로 하고, 그 밖의 시간에 주문이 있으면 범위를 넓힌다. */
 @Composable
-private fun HourlyChart(day: DaySales) {
+private fun HourlyChart(day: DaySales, selected: Int?, onSelect: (Int?) -> Unit) {
     val first = minOf(8, day.hourly.keys.minOrNull() ?: 8)
     val last = maxOf(18, day.hourly.keys.maxOrNull() ?: 18)
     val hours = (first..last).toList()
-    var selected by remember(day.date) { mutableStateOf<Int?>(null) }
     BarChart(
         values = hours.map { day.hourly[it] ?: 0 },
         labels = hours.map { stringResource(R.string.sales_hour, it) },
         // 막대가 늘어나면 폭을 줄여 겹치지 않게 한다.
         barWidth = if (hours.size <= 11) 50.dp else (550 / hours.size).dp,
         selected = selected,
-        onBarClick = { selected = it },
+        onSelect = onSelect,
     )
 }
 
 /**
  * 막대 그래프. 첫 막대는 왼쪽 끝, 마지막 막대는 오른쪽 끝에 맞춘다.
- * 칩은 고른 막대(없으면 가장 높은 막대) 위에 금액을 보여주고, 고른 막대가 있으면 나머지를 흐리게 한다.
+ *
+ * 막대를 누르면 나머지를 흐리게 하고 그 위에 금액 칩을 보여준다. 처음에는 칩이 없다.
+ * [onOpen]이 있으면 칩이나 고른 막대를 한 번 더 눌러 그날로 들어간다.
+ *
+ * @param onOpen 더 들어갈 화면이 없으면 null
+ * @param names 화면 읽기에서 읽는 막대 이름
+ * @param selectable 고를 수 없는 막대(오지 않은 날)를 누르면 빈 곳을 누른 것과 같다.
  */
 @Composable
 private fun BarChart(
     values: List<Int>,
     labels: List<String>,
     barWidth: Dp,
-    onBarClick: (Int) -> Unit,
-    selected: Int? = null,
+    selected: Int?,
+    onSelect: (Int?) -> Unit,
+    onOpen: ((Int) -> Unit)? = null,
+    names: List<String> = labels,
+    selectable: (Int) -> Boolean = { true },
 ) {
+    // 데이터가 바뀌어 막대 수가 줄었으면 선택을 보여주지 않는다.
+    val chosen = selected?.takeIf { it in values.indices }
     val max = values.maxOrNull() ?: 0
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val labelHeight = 32.dp
@@ -427,11 +460,14 @@ private fun BarChart(
         // 가장 높은 막대는 그림 영역의 약 70%
         val tallest = (barsHeight - chipSpace) * 0.75f
         val step = if (values.size > 1) (maxWidth - barWidth) / (values.size - 1) else 0.dp
+        // 막대가 가늘면 칸 폭 전체를 누르게 한다.
+        val touchWidth = if (barWidth < 44.dp) maxOf(step, barWidth) else barWidth
+        val areaWidth = maxWidth
 
         values.forEachIndexed { index, value ->
             val height = if (max == 0) 0.dp else tallest * (value.toFloat() / max)
             val x = step * index
-            val faded = selected != null && selected != index
+            val faded = chosen != null && chosen != index
             Box(
                 Modifier
                     .offset(x = x, y = barsHeight - height)
@@ -440,12 +476,19 @@ private fun BarChart(
                     .background(if (faded) OrmoColors.FillBrandWeak else OrmoColors.FillBrand),
             )
             // 낮은 막대도 누를 수 있게 칸 전체를 누름 영역으로 둔다.
+            val touchX = (x - (touchWidth - barWidth) / 2).coerceIn(0.dp, areaWidth - touchWidth)
             Box(
                 Modifier
-                    .offset(x = x)
-                    .size(width = barWidth, height = barsHeight)
-                    .clickable(role = Role.Button) { onBarClick(index) }
-                    .semantics { contentDescription = "${labels[index]} ${formatWon(value)}" },
+                    .offset(x = touchX)
+                    .size(width = touchWidth, height = barsHeight)
+                    .clickable(role = Role.Button) {
+                        when {
+                            !selectable(index) -> onSelect(null)
+                            index == chosen && onOpen != null -> onOpen(index)
+                            else -> onSelect(index)
+                        }
+                    }
+                    .semantics { contentDescription = "${names[index]} ${formatWon(value)}" },
             )
             // 글자는 막대보다 넓을 수 있어 가운데에 맞춰 넘치게 둔다.
             Text(
@@ -461,29 +504,61 @@ private fun BarChart(
             )
         }
 
-        val chipIndex = selected ?: if (max > 0) values.indexOf(max) else null
-        if (chipIndex != null) {
-            val value = values[chipIndex]
+        if (chosen != null) {
+            val value = values[chosen]
             val height = if (max == 0) 0.dp else tallest * (value.toFloat() / max)
-            val center = step * chipIndex + barWidth / 2
-            val chipTop = barsHeight - height - 36.dp
-            val areaWidth = maxWidth
-            Text(
-                text = formatWon(value),
-                style = OrmoType.BodySmSemibold,
-                color = OrmoColors.TextOnFill,
-                maxLines = 1,
-                modifier = Modifier
+            val center = step * chosen + barWidth / 2
+            // 높이 28인 칩을 막대 위 8에 둔다. 누르는 영역은 위아래 8씩 넓힌다.
+            val touchTop = barsHeight - height - 44.dp
+            val description = stringResource(R.string.sales_open_day, names[chosen], formatWon(value))
+            Box(
+                Modifier
                     // 칩은 막대 가운데에 맞추고, 그림 밖으로 나가면 안쪽 끝에 맞춘다.
                     .layout { measurable, constraints ->
                         val chip = measurable.measure(constraints.copy(minWidth = 0, minHeight = 0))
                         val left = (center.roundToPx() - chip.width / 2)
                             .coerceIn(0, areaWidth.roundToPx() - chip.width)
-                        layout(chip.width, chip.height) { chip.place(left, chipTop.roundToPx()) }
+                        layout(chip.width, chip.height) { chip.place(left, touchTop.roundToPx()) }
                     }
-                    .background(OrmoColors.FillNeutral, CircleShape)
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
-            )
+                    .then(
+                        if (onOpen == null) {
+                            Modifier
+                        } else {
+                            Modifier
+                                .clickable(interactionSource = null, indication = null, role = Role.Button) {
+                                    onOpen(chosen)
+                                }
+                                .semantics { contentDescription = description }
+                        },
+                    )
+                    .padding(vertical = 8.dp),
+            ) {
+                ValueChip(formatWon(value), opens = onOpen != null)
+            }
+        }
+    }
+}
+
+/** 막대 위의 금액 칩. 누르면 들어갈 수 있으면 [›]를 붙인다. */
+@Composable
+private fun ValueChip(text: String, opens: Boolean) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier
+            .background(OrmoColors.FillNeutral, CircleShape)
+            .padding(horizontal = if (opens) 6.dp else 8.dp, vertical = 4.dp),
+    ) {
+        Text(text, style = OrmoType.BodySmSemibold, color = OrmoColors.TextOnFill, maxLines = 1)
+        if (opens) {
+            // ">"는 직접 그린다. 화살표 아이콘은 그림 자체가 반투명이라 칩의 글자보다 흐리게 보인다.
+            val color = OrmoColors.TextOnFill
+            Canvas(Modifier.size(16.dp)) {
+                val stroke = 1.5.dp.toPx()
+                val tip = Offset(size.width * 0.62f, size.height / 2)
+                drawLine(color, Offset(size.width * 0.38f, size.height * 0.27f), tip, stroke, StrokeCap.Round)
+                drawLine(color, tip, Offset(size.width * 0.38f, size.height * 0.73f), stroke, StrokeCap.Round)
+            }
         }
     }
 }

@@ -36,6 +36,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -77,6 +78,16 @@ private sealed interface Editor {
     data class Option(val name: String) : Editor
 }
 
+/** 반영한 뒤 화면을 그대로 두고 띄우는 알림 */
+sealed interface MenuNotice {
+    data class Saved(val name: String) : MenuNotice
+    data class Added(val name: String) : MenuNotice
+
+    /** @param count 연결한 옵션 수. 0이면 모두 해제한 것 */
+    data class Linked(val menuName: String, val count: Int) : MenuNotice
+    data class OptionAdded(val name: String) : MenuNotice
+}
+
 /** 추가·수정·삭제를 열 수 있는 조건: 마감 + 2차 비밀번호 */
 class MenuAccess(
     val canEdit: Boolean,
@@ -92,6 +103,7 @@ class MenuActions(
     val onSaveMenu: (String?, MenuItem) -> Boolean,
     val onDeleteMenu: (String) -> Unit,
     val onAddOptionGroup: (OptionGroup, Set<String>) -> Boolean,
+    val onNotice: (MenuNotice) -> Unit,
     val onUploadPhoto: suspend (ByteArray) -> Result<String>,
     val onNoCamera: () -> Unit,
     /** 저장 버튼이 있는 편집 패널이 열리고 닫힐 때 */
@@ -127,12 +139,19 @@ fun MenuScreen(
     var category by rememberSaveable { mutableStateOf(MenuCategory.COFFEE) }
     var editor by remember { mutableStateOf<Editor?>(null) }
     var pending by remember { mutableStateOf<Editor?>(null) }
+    // 다른 것을 열 때만 패널의 입력 상태를 새로 만든다. 이름을 바꿔 저장해도 같은 패널이다.
+    var panelSession by remember { mutableIntStateOf(0) }
+
+    fun show(target: Editor) {
+        if (target != editor) panelSession += 1
+        editor = target
+    }
 
     fun open(target: Editor) {
         when {
             server != null -> server.onEditUnavailable()
             !access.canEdit -> access.onLocked()
-            access.unlocked -> editor = target
+            access.unlocked -> show(target)
             else -> {
                 pending = target
                 access.onRequestUnlock()
@@ -140,8 +159,9 @@ fun MenuScreen(
         }
     }
     LaunchedEffect(access.unlocked, pending) {
-        if (access.unlocked && pending != null) {
-            editor = pending
+        val target = pending
+        if (access.unlocked && target != null) {
+            show(target)
             pending = null
         }
     }
@@ -237,23 +257,28 @@ fun MenuScreen(
                             ),
                         )
                         val original = menus.firstOrNull { it.name == opened.original }
-                        key(opened) {
+                        key(panelSession) {
                             MenuEditorPanel(
+                                isNew = opened.original == null,
                                 original = original,
                                 newCategory = category,
                                 menus = menus,
                                 optionGroups = optionGroups,
-                                onSave = { item ->
-                                    if (actions.onSaveMenu(original?.name, item)) {
-                                        category = item.category
-                                        close()
+                                onSave = { previous, item ->
+                                    actions.onSaveMenu(previous, item).also { done ->
+                                        if (done) {
+                                            // 저장한 메뉴가 왼쪽 목록에 보이게 한다.
+                                            category = item.category
+                                            if (opened.original != null) editor = Editor.Menu(item.name)
+                                        }
                                     }
                                 },
                                 onDelete = {
-                                    original?.let { actions.onDeleteMenu(it.name) }
+                                    actions.onDeleteMenu(it)
                                     close()
                                 },
                                 onAddOptionGroup = actions.onAddOptionGroup,
+                                onNotice = actions.onNotice,
                                 onClose = close,
                                 onUploadPhoto = actions.onUploadPhoto,
                                 onNoCamera = actions.onNoCamera,
@@ -305,7 +330,9 @@ fun MenuScreen(
                             optionGroups = optionGroups,
                             preselected = emptySet(),
                             onAdd = { group, linked ->
-                                if (actions.onAddOptionGroup(group, linked)) close()
+                                actions.onAddOptionGroup(group, linked).also { done ->
+                                    if (done) actions.onNotice(MenuNotice.OptionAdded(group.name))
+                                }
                             },
                             onClose = close,
                             modifier = panelModifier,

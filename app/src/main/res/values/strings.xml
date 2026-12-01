@@ -90,8 +90,8 @@
     <string name="callout_rejected_refunding">%1$s에 거절했어요. 사유: %2$s\n결제 금액 %3$s은 환불을 처리하고 있어요</string>
     <string name="callout_customer_canceled_refunding">%1$s에 고객이 주문을 취소했어요\n결제 금액은 환불을 처리하고 있어요</string>
     <string name="callout_sold_out">%1$s를 오늘만 품절로 바꿨어요</string>
-    <string name="callout_auto_canceled">5분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 고객에게 전액 환불됐어요</string>
-    <string name="callout_auto_canceled_refunding">5분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 환불을 처리하고 있어요</string>
+    <string name="callout_auto_canceled">3분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 고객에게 전액 환불됐어요</string>
+    <string name="callout_auto_canceled_refunding">3분 안에 수락하지 않아 %1$s에 자동으로 취소됐어요\n결제 금액은 환불을 처리하고 있어요</string>
     <string name="callout_customer_canceled">%1$s에 고객이 주문을 취소했어요\n결제 금액은 고객에게 전액 환불됐어요</string>
     <string name="callout_store_canceled">관리자 웹에서 %1$s에 취소했어요. 사유: 기타\n결제 금액은 고객에게 전액 환불됐어요</string>
     <string name="callout_no_show">%1$s에 주문을 정리했어요. 고객에게는 ‘픽업 예정 시간이 지났어요’로 표시돼요.</string>
@@ -202,6 +202,7 @@
     <string name="sales_cups">%1$,d잔</string>
     <string name="sales_refund_value">%1$d건 · %2$s</string>
     <string name="sales_date_day">%1$d월 %2$d일 %3$s요일</string>
+    <string name="sales_open_day">%1$s %2$s, 일간 보기</string>
     <string name="sales_date_week">%1$d월 %2$d일 – %3$d일</string>
     <string name="sales_date_week_across">%1$d월 %2$d일 – %3$d월 %4$d일</string>
     <string name="sales_date_month">%1$d년 %2$d월</string>
@@ -252,6 +253,11 @@
     <string name="dialog_delete_menu_body">잠시 팔지 않을 거라면 ‘고객에게 보이기’를\n꺼 주세요</string>
     <string name="action_delete">삭제하기</string>
     <string name="snackbar_menu_deleted">%1$s 메뉴를 삭제했어요</string>
+    <string name="snackbar_menu_saved">%1$s 메뉴를 저장했어요</string>
+    <string name="snackbar_menu_added">%1$s 메뉴를 추가했어요</string>
+    <string name="snackbar_menu_linked">%1$s에 옵션 %2$d개를 연결했어요</string>
+    <string name="snackbar_menu_unlinked">%1$s의 옵션 연결을 모두 해제했어요</string>
+    <string name="snackbar_option_added">%1$s 옵션을 추가했어요</string>
     <string name="link_title">%1$s 옵션</string>
     <string name="link_new_option">새 옵션 만들기</string>
     <string name="link_apply">연결하기</string>

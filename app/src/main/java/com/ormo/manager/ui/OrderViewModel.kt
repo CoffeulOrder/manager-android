@@ -138,7 +138,7 @@ sealed interface OrderEvent {
     data class NoShowed(val pickupNo: Int) : OrderEvent
     data class AutoCanceled(val pickupNo: Int) : OrderEvent
     data class Refunded(val pickupNo: Int, val amount: Int) : OrderEvent
-    /** 자동 취소 2분 전. 알림음을 한 번 울린다. */
+    /** 자동 취소 2분 전과 1분 전. 그때마다 알림음을 한 번 울린다. */
     data class AutoCancelSoon(val pickupNo: Int) : OrderEvent
 
     /** 마감에서 영업 시작 */
@@ -272,7 +272,7 @@ class OrderViewModel(
     /** 직전에 접수 대기였던 주문. 여기서 "고객 취소"로 바뀐 것을 찾는다. */
     private var waitingOrderNos = requestedNos(repository.orders.value)
 
-    private val warnedAutoCancel = mutableSetOf<String>()
+    private val warnedAutoCancel = mutableSetOf<Pair<String, Long>>()
 
     /** 결제 취소에 실패해 다시 시도할 수 있는 요청 */
     private val failedRequests = mutableMapOf<String, () -> Unit>()
@@ -878,7 +878,7 @@ class OrderViewModel(
         )
     }
 
-    /** 화면에서 1초마다 부른다. 5분이 지난 접수 대기를 자동 취소하고, 2분 전에 한 번 알린다. */
+    /** 화면에서 1초마다 부른다. 3분이 지난 접수 대기를 자동 취소하고, 2분 전과 1분 전에 한 번씩 알린다. */
     fun onTick() {
         if (underMaintenance) return
         // 끊겨 있으면 자동으로 열거나 취소(환불)하지 않는다. 남은 시간 알림은 그대로 울린다.
@@ -887,12 +887,8 @@ class OrderViewModel(
         if (load.value != BoardLoad.DONE) return
 
         repository.orders.value
-            .filter { it.status == OrderStatus.REQUESTED && !isExpired(it) && it.orderNo !in warnedAutoCancel }
-            .filter { it.createdAt + AUTO_CANCEL_MILLIS - clock() <= AUTO_CANCEL_WARNING_MILLIS }
-            .forEach {
-                warnedAutoCancel += it.orderNo
-                emit(OrderEvent.AutoCancelSoon(it.pickupNo))
-            }
+            .filter { it.status == OrderStatus.REQUESTED && !isExpired(it) }
+            .forEach(::warnBeforeAutoCancel)
 
         if (!connected.value) return
         syncStoreIfDue()
@@ -912,6 +908,17 @@ class OrderViewModel(
                 }
                 autoCancel(order)
             }
+    }
+
+    /** 두 기준을 한꺼번에 지난 주문(늦게 받은 주문 등)은 한 번만 알린다. */
+    private fun warnBeforeAutoCancel(order: Order) {
+        val remaining = order.createdAt + AUTO_CANCEL_MILLIS - clock()
+        val passed = AUTO_CANCEL_WARNINGS_MILLIS
+            .map { order.orderNo to it }
+            .filter { (_, before) -> remaining <= before }
+        if (warnedAutoCancel.containsAll(passed)) return
+        warnedAutoCancel += passed
+        emit(OrderEvent.AutoCancelSoon(order.pickupNo))
     }
 
     private fun pollBoardIfDue() {
@@ -1303,7 +1310,8 @@ class OrderViewModel(
         private const val TEST_ORDER_TRIES = 3
         private const val REFUND_REASON_CODE = "REFUND_BY_OWNER"
         private const val AUTO_CANCEL_REASON_CODE = "AUTO_CANCEL_TIMEOUT"
-        const val AUTO_CANCEL_WARNING_MILLIS = 2 * 60_000L
+        /** 자동 취소까지 남은 시간이 이만큼 될 때마다 알린다. */
+        val AUTO_CANCEL_WARNINGS_MILLIS = listOf(2 * 60_000L, 60_000L)
 
         val Factory = viewModelFactory {
             initializer {

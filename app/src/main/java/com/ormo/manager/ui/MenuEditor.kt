@@ -77,7 +77,7 @@ private const val PRICE_DIGITS = 6
 private enum class PanelView { DETAIL, LINK, NEW_OPTION }
 
 /** 저장하기 전의 입력값. [price]는 숫자만 담는다. */
-private data class MenuDraft(
+internal data class MenuDraft(
     val name: String,
     val price: String,
     val description: String,
@@ -95,43 +95,87 @@ private data class MenuDraft(
         hidden = !visible,
         photo = photo,
     )
+
+    /** 저장돼 있는 [saved]와 달라진 것이 있는지. 아직 저장한 적이 없으면(null) 늘 true */
+    fun differsFrom(saved: MenuItem?): Boolean = saved == null || toItem() != saved.toDraft().toItem()
 }
 
+internal fun MenuItem.toDraft() = MenuDraft(
+    name = name,
+    price = price.toString(),
+    description = description,
+    category = category,
+    optionGroups = optionGroups,
+    visible = !hidden,
+    photo = photo,
+)
+
+private fun newDraft(category: MenuCategory) = MenuDraft(
+    name = "",
+    price = "",
+    description = "",
+    category = category,
+    optionGroups = emptyList(),
+    visible = true,
+    photo = null,
+)
+
 /**
- * 메뉴 상세·수정과 새 메뉴(Figma 3.2.1). [original]이 null이면 새 메뉴다.
- * [저장하기]/[추가하기]를 눌러야 반영되고, [×]로 닫으면 버린다.
+ * [연결하기] 뒤의 옵션 순서. 저장돼 있는 것과 같은 옵션을 골랐으면 그 순서로 돌려 바뀐 것이 없게 하고,
+ * 아니면 입력값의 순서를 지키며 새로 고른 것을 뒤에 붙인다.
+ *
+ * @param stored 저장돼 있는 순서. 아직 추가하지 않은 새 메뉴는 null
+ */
+internal fun linkedOrder(stored: List<String>?, draft: List<String>, chosen: List<String>): List<String> =
+    if (stored != null && stored.toSet() == chosen.toSet()) {
+        stored
+    } else {
+        draft.filter { it in chosen } + chosen.filterNot { it in draft }
+    }
+
+/**
+ * 메뉴 상세·수정과 새 메뉴(Figma 3.2.1).
+ * [저장하기]/[추가하기]를 눌러야 반영되고, [×]로 닫으면 버린다. 반영한 뒤에도 패널은 닫지 않고 알림만 띄운다.
+ * 바뀐 것이 없으면 버튼이 꺼진다. [연결하기]는 입력값에만 넣고 [저장하기]에서 반영한다.
+ * 방금 추가한 새 메뉴 화면에는 [저장하기]가 없어 [연결하기]가 바로 저장한다.
+ *
+ * @param isNew [추가하기]로 연 새 메뉴
+ * @param original 고치는 메뉴. 새 메뉴면 null
+ * @param onSave (이전 이름, 새 값). 이전 이름이 null이면 추가한다. 반영하지 못하면 false
  */
 @Composable
 fun MenuEditorPanel(
+    isNew: Boolean,
     original: MenuItem?,
     newCategory: MenuCategory,
     menus: List<MenuItem>,
     optionGroups: List<OptionGroup>,
-    onSave: (MenuItem) -> Unit,
-    onDelete: () -> Unit,
+    onSave: (String?, MenuItem) -> Boolean,
+    onDelete: (String) -> Unit,
     onAddOptionGroup: (OptionGroup, Set<String>) -> Boolean,
+    onNotice: (MenuNotice) -> Unit,
     onClose: () -> Unit,
     onUploadPhoto: suspend (ByteArray) -> Result<String>,
     onNoCamera: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var draft by remember {
-        mutableStateOf(
-            MenuDraft(
-                name = original?.name.orEmpty(),
-                price = original?.price?.toString().orEmpty(),
-                description = original?.description.orEmpty(),
-                category = original?.category ?: newCategory,
-                optionGroups = original?.optionGroups.orEmpty(),
-                visible = original?.hidden != true,
-                photo = original?.photo,
-            ),
-        )
-    }
+    var draft by remember { mutableStateOf(original?.toDraft() ?: newDraft(newCategory)) }
+    // 새 메뉴를 추가한 뒤에도 패널이 남는다. 그때 추가한 이름.
+    var addedName by remember { mutableStateOf<String?>(null) }
+    // 이름을 바꿔 저장한 직후 목록에서 잠깐 못 찾을 수 있어 마지막으로 본 것을 둔다.
+    val lastSeen = remember { arrayOfNulls<MenuItem>(1) }
+    if (original != null) lastSeen[0] = original
+    // 지금 저장돼 있는 모습. 아직 추가하지 않은 새 메뉴는 null
+    val saved = if (isNew) menus.firstOrNull { it.name == addedName } else lastSeen[0]
+    // 입력값이 저장돼 있는 메뉴의 것인지. 추가한 뒤 이름을 바꿨으면 아직 없는 메뉴다.
+    val existing = saved?.takeIf { !isNew || it.name == draft.name.trim() }
+    val savedName = if (isNew) null else saved?.name
+    val changed = draft.differsFrom(saved)
+    val focusManager = LocalFocusManager.current
     var view by remember { mutableStateOf(PanelView.DETAIL) }
     var linked by remember { mutableStateOf(emptyList<String>()) }
     var confirmingDelete by remember { mutableStateOf(false) }
-    val title = original?.name ?: stringResource(R.string.menu_new)
+    val title = if (isNew) stringResource(R.string.menu_new) else saved?.name.orEmpty()
     val openLink = {
         linked = draft.optionGroups
         view = PanelView.LINK
@@ -145,31 +189,48 @@ fun MenuEditorPanel(
         when (view) {
             PanelView.DETAIL -> MenuDetail(
                 title = title,
-                original = original,
+                original = if (isNew) null else saved,
                 draft = draft,
                 onDraft = { draft = it },
-                nameTaken = menus.isNameTaken(draft.name.trim(), original?.name),
-                // 사진을 올리는 동안에는 저장을 잠깐 막는다.
-                canSave = menus.canSave(original?.name, draft.toItem()) && !photo.uploading,
+                // 방금 추가한 그대로면 겹치는 이름이라고 하지 않는다.
+                nameTaken = changed && menus.isNameTaken(draft.name.trim(), savedName),
+                // 바뀐 것이 없거나 사진을 올리는 동안에는 저장을 막는다.
+                canSave = changed && menus.canSave(savedName, draft.toItem()) && !photo.uploading,
                 photo = photo,
                 optionGroups = optionGroups,
                 onLink = openLink,
-                onSave = { onSave(draft.toItem()) },
+                onSave = {
+                    val item = draft.toItem()
+                    if (onSave(savedName, item)) {
+                        // 키보드가 알림을 가리지 않게 내린다.
+                        focusManager.clearFocus()
+                        if (isNew) addedName = item.name
+                        onNotice(if (isNew) MenuNotice.Added(item.name) else MenuNotice.Saved(item.name))
+                    }
+                },
                 onDelete = { confirmingDelete = true },
                 onClose = onClose,
                 modifier = fill,
             )
             PanelView.LINK -> {
                 BackHandler { view = PanelView.DETAIL }
+                val menuName = existing?.name ?: draft.name.trim().ifEmpty { title }
                 OptionLink(
-                    menuName = draft.name.trim().ifEmpty { title },
+                    menuName = menuName,
                     optionGroups = optionGroups,
                     linked = linked,
                     onToggle = { linked = if (it in linked) linked - it else linked + it },
                     onNewOption = { view = PanelView.NEW_OPTION },
+                    canApply = linked.toSet() != draft.optionGroups.toSet(),
                     onApply = {
-                        draft = draft.copy(optionGroups = linked)
-                        view = PanelView.DETAIL
+                        val ordered = linkedOrder(saved?.optionGroups, draft.optionGroups, linked)
+                        // 방금 추가한 메뉴만 바로 저장한다. 그 밖에는 [저장하기] · [추가하기]에서 반영한다.
+                        val justAdded = existing?.takeIf { isNew }
+                        if (justAdded == null || onSave(justAdded.name, justAdded.copy(optionGroups = ordered))) {
+                            draft = draft.copy(optionGroups = ordered)
+                            linked = ordered
+                            onNotice(MenuNotice.Linked(menuName, ordered.size))
+                        }
                     },
                     onBack = { view = PanelView.DETAIL },
                     modifier = fill,
@@ -178,8 +239,8 @@ fun MenuEditorPanel(
             PanelView.NEW_OPTION -> {
                 BackHandler { view = PanelView.LINK }
                 // 아직 저장하지 않은 이름이 아니라 목록에 있는 이름으로 보여준다.
-                val current = original?.name ?: draft.name.trim()
-                val listed = if (original == null && current.isNotEmpty() && menus.none { it.name == current }) {
+                val current = existing?.name ?: draft.name.trim()
+                val listed = if (existing == null && current.isNotEmpty() && menus.none { it.name == current }) {
                     listOf(draft.toItem()) + menus
                 } else {
                     menus
@@ -190,13 +251,15 @@ fun MenuEditorPanel(
                     preselected = setOfNotNull(current.takeIf { it.isNotEmpty() }),
                     onAdd = { group, chosen ->
                         // 지금 고치는 메뉴는 [저장하기]에서 덮어쓰이지 않도록 입력값에도 넣는다.
-                        val others = if (original == null) chosen - current else chosen
-                        if (onAddOptionGroup(group, others)) {
-                            if (current in chosen) {
-                                draft = draft.copy(optionGroups = draft.optionGroups + group.name)
-                                linked = linked + group.name
+                        val others = if (existing == null) chosen - current else chosen
+                        onAddOptionGroup(group, others).also { added ->
+                            if (added) {
+                                if (current in chosen) {
+                                    draft = draft.copy(optionGroups = draft.optionGroups + group.name)
+                                    linked = linked + group.name
+                                }
+                                onNotice(MenuNotice.OptionAdded(group.name))
                             }
-                            view = PanelView.LINK
                         }
                     },
                     onClose = { view = PanelView.LINK },
@@ -215,9 +278,9 @@ fun MenuEditorPanel(
         description = draft.description.trim(),
     )
 
-    if (confirmingDelete && original != null) {
+    if (confirmingDelete && !isNew && saved != null) {
         AlertBox(
-            title = stringResource(R.string.dialog_delete_menu_title, original.name),
+            title = stringResource(R.string.dialog_delete_menu_title, saved.name),
             body = stringResource(R.string.dialog_delete_menu_body),
             onDismiss = { confirmingDelete = false },
         ) {
@@ -232,7 +295,7 @@ fun MenuEditorPanel(
                 tone = ButtonTone.DANGER,
                 onClick = {
                     confirmingDelete = false
-                    onDelete()
+                    onDelete(saved.name)
                 },
                 modifier = Modifier.weight(1f),
             )
@@ -379,6 +442,7 @@ private fun OptionLink(
     linked: List<String>,
     onToggle: (String) -> Unit,
     onNewOption: () -> Unit,
+    canApply: Boolean,
     onApply: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier,
@@ -391,6 +455,7 @@ private fun OptionLink(
                 text = stringResource(R.string.link_apply),
                 tone = ButtonTone.BRAND,
                 onClick = onApply,
+                enabled = canApply,
                 modifier = Modifier.weight(1f),
             )
         },
@@ -428,13 +493,18 @@ private fun OptionLink(
 
 private data class ItemDraft(val name: String = "", val price: String = "")
 
-/** 새 옵션 그룹(Figma 3.2.2 "옵션 추가"). 이름이 빈 항목 줄은 버린다. */
+/**
+ * 새 옵션 그룹(Figma 3.2.2 "옵션 추가"). 이름이 빈 항목 줄은 버린다.
+ * 추가한 뒤에도 패널은 남고, 그룹을 바꾸기 전에는 버튼이 꺼진다.
+ *
+ * @param onAdd 추가하지 못하면 false
+ */
 @Composable
 fun NewOptionPanel(
     menus: List<MenuItem>,
     optionGroups: List<OptionGroup>,
     preselected: Set<String>,
-    onAdd: (OptionGroup, Set<String>) -> Unit,
+    onAdd: (OptionGroup, Set<String>) -> Boolean,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -449,7 +519,11 @@ fun NewOptionPanel(
         options = items.filter { it.name.isNotBlank() }
             .map { MenuOption(it.name.trim(), it.price.toIntOrNull() ?: 0) },
     )
-    val duplicated = optionGroups.hasDuplicateName(group.name, group.options.map { it.name })
+    // 방금 추가한 그대로면 다시 추가하지 않고, 겹치는 이름이라고도 하지 않는다.
+    var added by remember { mutableStateOf<OptionGroup?>(null) }
+    val changed = group != added
+    val duplicated = changed && optionGroups.hasDuplicateName(group.name, group.options.map { it.name })
+    val focusManager = LocalFocusManager.current
 
     Panel(
         modifier = modifier,
@@ -459,8 +533,13 @@ fun NewOptionPanel(
             ActionButton(
                 text = stringResource(R.string.action_add),
                 tone = ButtonTone.BRAND,
-                onClick = { onAdd(group, chosen) },
-                enabled = optionGroups.canAdd(group),
+                onClick = {
+                    if (onAdd(group, chosen)) {
+                        added = group
+                        focusManager.clearFocus()
+                    }
+                },
+                enabled = changed && optionGroups.canAdd(group),
                 modifier = Modifier.weight(1f),
             )
         },
