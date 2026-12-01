@@ -1,8 +1,11 @@
 package com.ormo.manager.ui
 
+import com.google.gson.JsonObject
 import com.ormo.manager.data.ActionResult
 import com.ormo.manager.data.InMemoryMenuRepository
 import com.ormo.manager.data.InMemoryOrderRepository
+import com.ormo.manager.data.MenuGateway
+import com.ormo.manager.data.MenuLoad
 import com.ormo.manager.data.OrderAction
 import com.ormo.manager.data.OrderRepository
 import com.ormo.manager.data.RefundBlock
@@ -675,7 +678,7 @@ class OrderViewModelTest {
 
     @Test
     fun serverClose_rejectsEveryPendingOrderFirst() = runTest {
-        val orders = RemoteOrders(listOf(order("a"), order("b"), order("c", status = OrderStatus.ACCEPTED)))
+        val orders = RemoteOrders(listOf(order("a"), order("b")))
         val vm = remoteViewModel(orders)
         val events = collectEvents(vm)
         vm.reload()
@@ -782,6 +785,97 @@ class OrderViewModelTest {
 
         assertTrue(vm.uiState.value.dialog is OrderDialog.Expired)
         assertTrue(events.isEmpty())
+    }
+
+    // ---- 서버 메뉴 ----
+
+    private class RecordingMenu : MenuGateway {
+        val sent = mutableListOf<String>()
+        var loads = 0
+        var failing = false
+
+        override val menus = MutableStateFlow(
+            listOf(MenuItem("아메리카노", 0, MenuCategory.COFFEE, serverId = 7)),
+        )
+        override val optionGroups = MutableStateFlow(emptyList<OptionGroup>())
+        override val state = MutableStateFlow(MenuLoad.LOADED)
+
+        override suspend fun load(): Boolean {
+            loads += 1
+            return true
+        }
+
+        override suspend fun setMenuSoldOut(menuId: String, soldOut: Boolean) = record("menu $menuId $soldOut")
+
+        override suspend fun setOptionSoldOut(optionId: String, menuName: String?, soldOut: Boolean) =
+            record("option $optionId $menuName $soldOut")
+
+        private fun record(line: String): Result<Unit> {
+            sent += line
+            return if (failing) Result.failure(IOException()) else Result.success(Unit)
+        }
+    }
+
+    private fun menuServerViewModel(orders: RemoteOrders, menu: RecordingMenu) = OrderViewModel(
+        repository = orders,
+        paymentGateway = gateway,
+        clock = { now },
+        serverMenu = menu,
+    )
+
+    @Test
+    fun serverMenu_isShown_loadedWithTheBoard_andOnOpen() = runTest {
+        val menu = RecordingMenu()
+        val vm = menuServerViewModel(RemoteOrders(), menu)
+
+        vm.reload()
+        assertEquals(1, menu.loads)
+        vm.onMenuOpened()
+        assertEquals(2, menu.loads)
+        assertEquals(listOf("7"), vm.menus.value.map { it.id })
+    }
+
+    @Test
+    fun serverSoldOut_isSent_warnsPendingOrders_andCanBeRetried() = runTest {
+        val menu = RecordingMenu()
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = menuServerViewModel(orders, menu)
+        val events = collectEvents(vm)
+        vm.reload()
+
+        vm.onSoldOutChange("7", true)
+        vm.onOptionSoldOutChange("사이즈/L", true)
+        vm.onOptionMenuSoldOutChange("사이즈/L", "아메리카노", false)
+
+        assertEquals(
+            listOf("menu 7 true", "option 사이즈/L null true", "option 사이즈/L 아메리카노 false"),
+            menu.sent,
+        )
+        assertEquals(listOf<OrderEvent>(OrderEvent.SoldOutInPendingOrders(1)), events)
+
+        menu.failing = true
+        vm.onSoldOutChange("7", false)
+        assertEquals(OrderEvent.SoldOutFailed("menu:7"), events.last())
+        menu.failing = false
+        vm.retry("menu:7")
+        assertEquals(listOf("menu 7 false", "menu 7 false"), menu.sent.takeLast(2))
+    }
+
+    @Test
+    fun serverReject_soldOutIsSentOnlyAfterTheRejectSucceeds() = runTest {
+        val menu = RecordingMenu()
+        val orders = RemoteOrders(listOf(order("a"), order("b")))
+        val vm = menuServerViewModel(orders, menu)
+        vm.reload()
+        orders.answers += ActionResult.Failed()
+
+        vm.onRejectClick("a")
+        vm.onRejectConfirm(RejectReason.OUT_OF_STOCK, listOf("아메리카노"))
+        assertTrue(menu.sent.isEmpty())
+
+        vm.onRejectClick("b")
+        vm.onRejectConfirm(RejectReason.OUT_OF_STOCK, listOf("아메리카노"))
+        assertEquals(listOf("menu 7 true"), menu.sent)
     }
 
     private fun unpriced(no: String) = order(no, total = 0)
@@ -1374,8 +1468,11 @@ class OrderViewModelTest {
 
     @Test
     fun startingTheStore_onANewDay_emptiesEarlierHistory_butNotUnfinishedOrders() = runTest {
-        val vm = viewModelInUtc(order("A", OrderStatus.COMPLETED), order("B", OrderStatus.ACCEPTED))
+        val repository = InMemoryOrderRepository(listOf(order("A", OrderStatus.COMPLETED))) { now }
+        val vm = OrderViewModel(repository, gateway, { now }, zone = ZoneOffset.UTC)
         vm.closeStore()
+        // 앱에서는 처리 중인 주문을 남긴 채 마감할 수 없지만, 다른 곳에서 마감했으면 남아 있을 수 있다.
+        repository.add(order("B", OrderStatus.ACCEPTED))
         now = START + 24 * 60 * 60_000L
         assertEquals("영업을 시작하기 전에는 남아 있다", setOf("A"), vm.historyNos())
 
@@ -1401,19 +1498,91 @@ class OrderViewModelTest {
 
     @Test
     fun close_withoutPendingOrders_closesAfterOneConfirm() = runTest {
-        val vm = viewModel(order("A", OrderStatus.ACCEPTED))
+        val vm = viewModel(order("A", OrderStatus.COMPLETED))
         val events = collectEvents(vm)
         vm.onCloseClick()
         assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
         vm.onCloseConfirm()
         assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
 
-        // 마감 뒤에도 받은 주문은 계속 처리할 수 있다.
-        vm.onCooked("A")
-        assertEquals(OrderStatus.READY, vm.status("A"))
-
         vm.onOpenStore()
         assertEquals(listOf<OrderEvent>(OrderEvent.StoreStarted), events)
+    }
+
+    @Test
+    fun close_isBlockedWhileAnyOrderIsPreparingOrReady() = runTest {
+        for (status in listOf(OrderStatus.ACCEPTED, OrderStatus.READY)) {
+            val vm = viewModel(order("p"), order("A", status, readyAt = START))
+
+            vm.onCloseClick()
+
+            assertEquals(StoreDialog.CloseBlocked(1), vm.uiState.value.storeDialog)
+            vm.onCloseConfirm()
+            vm.onCancelPendingAndClose()
+            assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+            assertEquals("마감하지 못하면 접수 대기를 취소하지 않는다", OrderStatus.REQUESTED, vm.status("p"))
+            assertTrue(gateway.calls.isEmpty())
+        }
+    }
+
+    @Test
+    fun close_isPossibleOnceEverythingIsHandled() = runTest {
+        val vm = viewModel(order("A", OrderStatus.ACCEPTED))
+        vm.onCooked("A")
+        vm.onCloseClick()
+        assertEquals("되돌리기 시간 안의 픽업 대기도 남은 주문이다", StoreDialog.CloseBlocked(1), vm.uiState.value.storeDialog)
+        vm.onStoreDialogDismiss()
+
+        vm.onPickedUp("A")
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+
+        assertEquals(StoreStatus.Closed, vm.uiState.value.storeStatus)
+    }
+
+    @Test
+    fun close_checksAgain_whenAnOrderWasAcceptedWhileADialogWasOpen() = runTest {
+        val vm = viewModel(order("p"))
+        vm.onCloseClick()
+        vm.onAccept("p")
+        vm.onCloseConfirm()
+        assertEquals(StoreDialog.CloseBlocked(1), vm.uiState.value.storeDialog)
+
+        val other = viewModel(order("p"), order("q"))
+        other.onCloseClick()
+        other.onCloseConfirm()
+        other.onAccept("p")
+        other.onCancelPendingAndClose()
+
+        assertEquals(StoreDialog.CloseBlocked(1), other.uiState.value.storeDialog)
+        assertEquals(OrderStatus.REQUESTED, other.status("q"))
+        assertEquals(StoreStatus.Open, other.uiState.value.storeStatus)
+    }
+
+    private fun serverRefusesClose(count: Int) = ApiException.Rejected(
+        409,
+        "ST002",
+        "처리 중인 주문이 있어요. 그래도 마감할까요?",
+        JsonObject().apply { addProperty("activeOrderCount", count) },
+        emptyList(),
+    )
+
+    @Test
+    fun serverStore_refusingToClose_explainsWithoutAskingToForce() = runTest {
+        val server = RecordingStore()
+        val vm = serverViewModel(server)
+        val events = collectEvents(vm)
+        server.failure = serverRefusesClose(2)
+
+        vm.onCloseClick()
+        vm.onCloseConfirm()
+
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        assertEquals(StoreDialog.CloseBlocked(2), vm.uiState.value.storeDialog)
+        assertTrue("서버의 '그래도 마감할까요?'를 보여주지 않는다", events.isEmpty())
+        server.failure = null
+        vm.retry(OrderViewModel.STORE_RETRY_KEY)
+        assertEquals("다시 시도할 것이 없다", listOf(RemoteStoreStatus.CLOSED), server.changes)
     }
 
     @Test

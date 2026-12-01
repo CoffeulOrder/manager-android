@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.ormo.manager.R
+import com.ormo.manager.data.MenuLoad
 import com.ormo.manager.domain.MenuCategory
 import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.OptionGroup
@@ -98,6 +99,15 @@ class MenuActions(
 )
 
 /**
+ * 서버의 메뉴를 보여줄 때. 가격과 카테고리를 몰라 칸을 비우고 한 목록으로 보이며, 추가 · 수정은 할 수 없다.
+ */
+class ServerMenuView(
+    val load: MenuLoad,
+    val onRetry: () -> Unit,
+    val onEditUnavailable: () -> Unit,
+)
+
+/**
  * 메뉴 관리(Figma 3.2). 품절 스위치는 영업 중에도 바로 저장하고 비밀번호를 묻지 않는다.
  * 추가·수정·삭제·숨김은 [MenuAccess]를 통과해야 열린다. 옵션 상세는 품절만 다뤄 바로 열린다. 메뉴 사진은 아직 없다.
  */
@@ -110,6 +120,8 @@ fun MenuScreen(
     modifier: Modifier = Modifier,
     /** 왼쪽 아래에 계속 떠 있는 알림의 높이. 목록이 그 위에서 끝나 마지막 줄이 가려지지 않게 한다. */
     bottomInset: Dp = 0.dp,
+    /** null이면 앱 안의 메뉴 */
+    server: ServerMenuView? = null,
 ) {
     var section by rememberSaveable { mutableStateOf(MenuSection.ITEMS) }
     var category by rememberSaveable { mutableStateOf(MenuCategory.COFFEE) }
@@ -118,6 +130,7 @@ fun MenuScreen(
 
     fun open(target: Editor) {
         when {
+            server != null -> server.onEditUnavailable()
             !access.canEdit -> access.onLocked()
             access.unlocked -> editor = target
             else -> {
@@ -160,7 +173,12 @@ fun MenuScreen(
             },
         )
         val opened = editor
-        if (opened == null) {
+        if (server != null && server.load != MenuLoad.LOADED) {
+            // 받기 전에는 비워 두고, 못 받으면 예시 메뉴 대신 실패를 알린다.
+            if (server.load == MenuLoad.FAILED) {
+                LoadFailed(server.onRetry, Modifier.fillMaxSize(), R.string.menu_failed_title)
+            }
+        } else if (opened == null) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 24.dp + bottomInset),
@@ -168,7 +186,7 @@ fun MenuScreen(
                 when (section) {
                     MenuSection.ITEMS -> {
                         Toolbar(stringResource(R.string.add_menu), { open(Editor.Menu(null)) }) {
-                            MenuCategory.entries.forEach {
+                            if (server == null) MenuCategory.entries.forEach {
                                 SelectChip(
                                     text = stringResource(categoryRes(it)),
                                     selected = category == it,
@@ -177,7 +195,7 @@ fun MenuScreen(
                             }
                         }
                         MenuList(
-                            menus = menus.filter { it.category == category },
+                            menus = menus.filter { server != null || it.category == category },
                             selected = null,
                             onSoldOutChange = actions.onSoldOutChange,
                             onOpen = { open(Editor.Menu(it)) },
@@ -254,17 +272,17 @@ fun MenuScreen(
                             nameOnly = true,
                             modifier = listModifier,
                         )
-                        val group = optionGroups.firstOrNull { g -> g.options.any { it.name == opened.name } }
-                        val option = group?.options?.firstOrNull { it.name == opened.name }
+                        val group = optionGroups.firstOrNull { g -> g.options.any { it.id == opened.name } }
+                        val option = group?.options?.firstOrNull { it.id == opened.name }
                         if (group != null && option != null) {
                             key(opened) {
                                 OptionDetailPanel(
                                     group = group,
                                     option = option,
                                     menus = menus,
-                                    onAllSoldOutChange = { actions.onOptionSoldOutChange(option.name, it) },
+                                    onAllSoldOutChange = { actions.onOptionSoldOutChange(option.id, it) },
                                     onMenuSoldOutChange = { menuName, soldOut ->
-                                        actions.onOptionMenuSoldOutChange(option.name, menuName, soldOut)
+                                        actions.onOptionMenuSoldOutChange(option.id, menuName, soldOut)
                                     },
                                     onClose = close,
                                     modifier = panelModifier,
@@ -333,13 +351,13 @@ private fun MenuList(
             .clip(RoundedCornerShape(16.dp))
             .background(OrmoColors.BackgroundDefault),
     ) {
-        items(shown, key = { it.name }) { menu ->
+        items(shown, key = { it.id }) { menu ->
             SaleRow(
                 title = menu.name,
-                subtitle = formatWon(menu.price),
+                subtitle = menuPrice(menu),
                 soldOut = menu.soldOut,
                 selected = menu.name == selected,
-                onSoldOutChange = { onSoldOutChange(menu.name, it) },
+                onSoldOutChange = { onSoldOutChange(menu.id, it) },
                 onClick = { onOpen(menu.name) },
             )
         }
@@ -352,10 +370,10 @@ private fun MenuList(
                     modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 16.dp, bottom = 8.dp),
                 )
             }
-            items(hidden, key = { it.name }) { menu ->
+            items(hidden, key = { it.id }) { menu ->
                 SaleRow(
                     title = menu.name,
-                    subtitle = formatWon(menu.price),
+                    subtitle = menuPrice(menu),
                     soldOut = false,
                     hidden = true,
                     selected = menu.name == selected,
@@ -366,6 +384,9 @@ private fun MenuList(
         }
     }
 }
+
+/** 서버 메뉴는 가격을 몰라 비운다. */
+private fun menuPrice(menu: MenuItem): String = if (menu.serverId == null) formatWon(menu.price) else ""
 
 /** 두 칸: 왼쪽은 앞의 그룹들, 오른쪽은 마지막 그룹. 칸이 넘치면 칸 안에서 스크롤한다. */
 @Composable
@@ -416,34 +437,35 @@ private fun OptionColumn(
     ) {
         groups.forEach { group ->
             // 걸러도 그룹 머리는 남긴다.
-            GroupHeader(group, nameOnly)
-            val linked = menus.namesUsing(group.name)
+            GroupHeader(group, nameOnly || group.partial)
             group.options
                 .filter {
                     // 일부 메뉴만 품절인 옵션은 아직 파는 것으로 거른다.
                     filter == OptionFilter.ALL ||
-                        (filter == OptionFilter.SOLD_OUT) == (it.saleState(linked) == OptionSale.SOLD_OUT)
+                        (filter == OptionFilter.SOLD_OUT) ==
+                        (it.saleState(menus.namesUsing(group, it)) == OptionSale.SOLD_OUT)
                 }
                 .forEach { option ->
+                    val linked = menus.namesUsing(group, option)
                     val sale = option.saleState(linked)
                     // 고른 줄이 목록 밖에 있으면 보이는 곳까지 스크롤한다.
                     val requester = remember { BringIntoViewRequester() }
-                    if (option.name == selected) {
+                    if (option.id == selected) {
                         LaunchedEffect(Unit) { requester.bringIntoView() }
                     }
                     Box(Modifier.bringIntoViewRequester(requester)) {
                         SaleRow(
                             title = option.name,
-                            subtitle = stringResource(
-                                R.string.option_subtitle,
-                                formatWon(option.extraPrice),
-                                linked.size,
-                            ),
+                            subtitle = if (group.partial) {
+                                stringResource(R.string.option_subtitle_no_price, linked.size)
+                            } else {
+                                stringResource(R.string.option_subtitle, formatWon(option.extraPrice), linked.size)
+                            },
                             soldOut = sale == OptionSale.SOLD_OUT,
                             partly = sale == OptionSale.PARTLY_SOLD_OUT,
-                            selected = option.name == selected,
-                            onSoldOutChange = { actions.onOptionSoldOutChange(option.name, it) },
-                            onClick = { onOpen(option.name) },
+                            selected = option.id == selected,
+                            onSoldOutChange = { actions.onOptionSoldOutChange(option.id, it) },
+                            onClick = { onOpen(option.id) },
                         )
                     }
                 }
@@ -593,11 +615,13 @@ private fun SaleRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                subtitle,
-                style = OrmoType.BodySmRegular,
-                color = if (soldOut || hidden) OrmoColors.TextQuaternary else OrmoColors.TextTertiary,
-            )
+            if (subtitle.isNotEmpty()) {
+                Text(
+                    subtitle,
+                    style = OrmoType.BodySmRegular,
+                    color = if (soldOut || hidden) OrmoColors.TextQuaternary else OrmoColors.TextTertiary,
+                )
+            }
         }
         if (hidden) {
             Text(stringResource(R.string.menu_hidden), style = OrmoType.BodyMdRegular, color = OrmoColors.TextTertiary)

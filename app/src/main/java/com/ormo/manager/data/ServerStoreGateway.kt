@@ -32,7 +32,8 @@ class ServerStoreGateway(
     }
 
     /**
-     * 마감은 `force`로 보낸다. 앱은 접수 대기를 먼저 취소하고, 이미 받은 주문은 마감 뒤에도 처리하기 때문이다(F5).
+     * 마감도 `force` 없이 보낸다. 앱은 접수 대기를 먼저 취소하고, 제조 중 · 픽업 대기가 남으면 마감하지 않는다.
+     * 화면에 없는 주문이 서버에 남아 있으면 서버가 막는다(ST002).
      */
     override suspend fun changeStatus(to: RemoteStoreStatus): Result<Unit> {
         val id = storeId() ?: return signedOut()
@@ -40,7 +41,7 @@ class ServerStoreGateway(
             method = HttpMethod.PATCH,
             path = "/api/v1/staff/stores/$id/status",
             type = Unit::class.java,
-            body = mapOf("status" to to.name, "force" to (to == RemoteStoreStatus.CLOSED)),
+            body = mapOf("status" to to.name, "force" to false),
         ).map { }
     }
 

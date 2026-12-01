@@ -56,7 +56,7 @@ fun OptionDetailPanel(
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val linked = menus.namesUsing(group.name)
+    val linked = menus.namesUsing(group, option)
     val sale = option.saleState(linked)
     val scroll = rememberScrollState()
 
@@ -105,13 +105,17 @@ fun OptionDetailPanel(
             }
             Column(Modifier.padding(start = 24.dp, end = 24.dp, top = 12.dp)) {
                 Text(
-                    text = stringResource(
-                        R.string.option_detail_summary,
-                        group.name,
-                        stringResource(if (group.required) R.string.group_required else R.string.group_optional),
-                        formatWon(option.extraPrice),
-                        linked.size,
-                    ),
+                    text = if (group.partial) {
+                        stringResource(R.string.option_detail_summary_no_price, group.name, linked.size)
+                    } else {
+                        stringResource(
+                            R.string.option_detail_summary,
+                            group.name,
+                            stringResource(if (group.required) R.string.group_required else R.string.group_optional),
+                            formatWon(option.extraPrice),
+                            linked.size,
+                        )
+                    },
                     style = OrmoType.BodyMdRegular,
                     color = OrmoColors.TextSecondary,
                 )

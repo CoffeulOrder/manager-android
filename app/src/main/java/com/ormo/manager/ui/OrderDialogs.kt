@@ -169,6 +169,23 @@ internal fun AlertBox(
     }
 }
 
+/** 제조 중 · 픽업 대기가 남아 마감할 수 없을 때. Figma 시안이 없어 알림 창 모양을 따랐다. */
+@Composable
+fun CloseBlockedDialog(count: Int, onConfirm: () -> Unit) {
+    AlertBox(
+        title = stringResource(R.string.close_blocked_title, count),
+        body = stringResource(R.string.close_blocked_body),
+        onDismiss = onConfirm,
+    ) {
+        ActionButton(
+            text = stringResource(R.string.dialog_confirm),
+            tone = ButtonTone.BRAND,
+            onClick = onConfirm,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
 @Composable
 private fun FieldLabel(text: String) {
     Text(text, style = OrmoType.BodyMdSemibold, color = OrmoColors.TextSecondary)

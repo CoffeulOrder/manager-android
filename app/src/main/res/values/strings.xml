@@ -127,6 +127,8 @@
     <string name="close_pending_title">수락 대기 주문이 %1$d건 있어요</string>
     <string name="close_pending_body">마감하면 남은 주문을 모두 취소하고\n고객에게 전액 환불해요</string>
     <string name="close_pending_confirm">모두 취소하기</string>
+    <string name="close_blocked_title">처리 중인 주문이 %1$d건 있어요</string>
+    <string name="close_blocked_body">제조 중 · 픽업 대기 주문을\n모두 처리한 뒤 마감해 주세요</string>
 
     <!-- 메뉴 관리 -->
     <string name="menu_tab_items">메뉴</string>
@@ -146,6 +148,12 @@
     <string name="option_group_optional">%1$s · 선택</string>
     <string name="option_group_optional_max">%1$s · 선택 · 최대 %2$d개</string>
     <string name="option_subtitle">+%1$s · 메뉴 %2$d개</string>
+    <!-- 서버 메뉴: 가격 · 필수 여부를 모른다. -->
+    <string name="option_subtitle_no_price">메뉴 %1$d개</string>
+    <string name="option_detail_summary_no_price">%1$s · 메뉴 %2$d개</string>
+    <string name="menu_failed_title">메뉴를 불러오지 못했어요</string>
+    <string name="snackbar_sold_out_failed">품절을 바꾸지 못했어요</string>
+    <string name="snackbar_menu_edit_unavailable">메뉴 추가·수정은 아직 준비 중이에요</string>
     <string name="snackbar_sold_out_pending">수락 대기 주문 %1$d건이 있어요</string>
 
     <!-- 2차 비밀번호 -->
@@ -407,7 +415,7 @@
     <string name="snackbar_paused_until">%1$s까지 주문을 받지 않아요</string>
     <string name="snackbar_paused">주문을 받지 않고 있어요</string>
     <string name="snackbar_take_orders">주문 받기</string>
-    <string name="snackbar_closed">영업이 종료되었지만, 접수된 주문은 계속 처리할 수 있어요</string>
+    <string name="snackbar_closed">영업이 종료되었어요</string>
     <string name="snackbar_start_store">영업 시작하기</string>
     <string name="snackbar_store_started">영업을 시작했어요</string>
     <string name="snackbar_store_resumed">영업을 재개했어요</string>

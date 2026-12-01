@@ -633,7 +633,11 @@ private fun RankingRow(title: String, subtitle: String, amount: String, onClick:
 
 /** 불러오기 실패(Figma 6.1.4) */
 @Composable
-private fun LoadFailed(onRetry: () -> Unit, modifier: Modifier = Modifier) {
+internal fun LoadFailed(
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    titleRes: Int = R.string.sales_failed_title,
+) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -653,7 +657,7 @@ private fun LoadFailed(onRetry: () -> Unit, modifier: Modifier = Modifier) {
             )
         }
         Text(
-            stringResource(R.string.sales_failed_title),
+            stringResource(titleRes),
             style = OrmoType.BodyLgSemibold,
             color = OrmoColors.TextStrong,
             modifier = Modifier.padding(top = 20.dp),

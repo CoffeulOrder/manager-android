@@ -6,7 +6,9 @@ import com.ormo.manager.auth.FakeAuthGateway
 import com.ormo.manager.auth.KeystoreSessionStore
 import com.ormo.manager.auth.ServerAuthGateway
 import com.ormo.manager.auth.SessionManager
+import com.ormo.manager.data.MenuGateway
 import com.ormo.manager.data.OrderRepository
+import com.ormo.manager.data.ServerMenuRepository
 import com.ormo.manager.data.ServerOrderRepository
 import com.ormo.manager.data.ServerStoreGateway
 import com.ormo.manager.data.StoreGateway
@@ -56,6 +58,15 @@ class OrmoApplication : Application() {
     val storeGateway: StoreGateway? by lazy {
         if (ServerConfig.USE_SERVER) {
             ServerStoreGateway(signedInApi, storeId = { sessions.session?.storeId })
+        } else {
+            null
+        }
+    }
+
+    /** 서버를 쓰지 않으면 null */
+    val menuGateway: MenuGateway? by lazy {
+        if (ServerConfig.USE_SERVER) {
+            ServerMenuRepository(signedInApi, storeId = { sessions.session?.storeId })
         } else {
             null
         }
