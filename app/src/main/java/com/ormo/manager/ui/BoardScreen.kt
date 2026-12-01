@@ -93,7 +93,6 @@ fun BoardScreen(
     load: BoardLoad = BoardLoad.DONE,
     /** 왼쪽 아래에 계속 떠 있는 알림에 가리는 높이. 카드 목록과 [↓]가 그 위에서 끝난다. */
     pendingInset: Dp = 0.dp,
-    preparingInset: Dp = 0.dp,
 ) {
     if (load != BoardLoad.DONE) {
         LoadingBoard(showSkeleton = load != BoardLoad.WAITING, modifier = modifier)
@@ -126,7 +125,6 @@ fun BoardScreen(
             countColor = OrmoColors.TextTertiary,
             emptyIcon = R.drawable.ic_cup,
             emptyText = stringResource(R.string.empty_preparing),
-            bottomInset = preparingInset,
         ) { order -> PreparingCard(order, now, actions, offline) }
 
         OrderColumn(

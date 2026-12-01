@@ -7,6 +7,10 @@ enum class OptionSale { ON_SALE, PARTLY_SOLD_OUT, SOLD_OUT }
 fun List<MenuItem>.namesUsing(groupName: String): List<String> =
     filter { groupName in it.optionGroups }.map { it.name }
 
+/** [option]을 쓰는 메뉴 이름 */
+fun List<MenuItem>.namesUsing(group: OptionGroup, option: MenuOption): List<String> =
+    option.menus ?: namesUsing(group.name)
+
 fun MenuOption.isSoldOutFor(menuName: String): Boolean = soldOut || menuName in soldOutMenus
 
 /** [linked]는 이 옵션을 쓰는 메뉴 이름이다. */

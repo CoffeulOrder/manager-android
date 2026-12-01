@@ -8,6 +8,8 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.ormo.manager.OrmoApplication
 import com.ormo.manager.data.ActionResult
 import com.ormo.manager.data.InMemoryMenuRepository
+import com.ormo.manager.data.MenuGateway
+import com.ormo.manager.data.MenuLoad
 import com.ormo.manager.data.InMemoryOrderRepository
 import com.ormo.manager.data.MockMenus
 import com.ormo.manager.data.MockOptions
@@ -34,6 +36,7 @@ import com.ormo.manager.domain.PauseReason
 import com.ormo.manager.domain.RefundReason
 import com.ormo.manager.domain.RejectReason
 import com.ormo.manager.domain.StoreStatus
+import com.ormo.manager.network.ApiCode
 import com.ormo.manager.network.ApiException
 import com.ormo.manager.payment.FakePaymentGateway
 import com.ormo.manager.payment.PaymentGateway
@@ -73,6 +76,9 @@ sealed interface StoreDialog {
 
     /** 마감하려는데 접수 대기가 남아 있을 때 */
     data class CloseWithPending(val count: Int) : StoreDialog
+
+    /** 제조 중 · 픽업 대기 주문이 남아 마감할 수 없을 때 */
+    data class CloseBlocked(val count: Int) : StoreDialog
 }
 
 private data class StoreState(
@@ -174,6 +180,9 @@ sealed interface OrderEvent {
     /** 서버가 영업 상태를 바꾸지 않았다. [OrderViewModel.STORE_RETRY_KEY]로 다시 시도할 수 있다. */
     data class StoreChangeFailed(val serverMessage: String?) : OrderEvent
 
+    /** 서버가 품절을 바꾸지 않았다. [orderNo]로 [OrderViewModel.retry]를 부른다. */
+    data class SoldOutFailed(val retryKey: String) : OrderEvent
+
     /** [OrderViewModel.retry]로 다시 시도할 수 있다. */
     data class PaymentCancelFailed(val orderNo: String, val pickupNo: Int) : OrderEvent
 }
@@ -186,12 +195,17 @@ class OrderViewModel(
     private val zone: ZoneId = ZoneId.systemDefault(),
     /** null이면 영업 상태를 앱 안에서만 바꾼다(서버를 쓰지 않을 때). */
     private val storeGateway: StoreGateway? = null,
+    /** 있으면 메뉴 · 옵션 · 품절을 서버에서 다룬다. */
+    private val serverMenu: MenuGateway? = null,
 ) : ViewModel() {
 
     /** 매출 계산에 쓰는 전체 주문 */
     val allOrders: StateFlow<List<Order>> = repository.orders
-    val menus: StateFlow<List<MenuItem>> = menuRepository.menus
-    val optionGroups: StateFlow<List<OptionGroup>> = menuRepository.optionGroups
+    val menus: StateFlow<List<MenuItem>> = serverMenu?.menus ?: menuRepository.menus
+    val optionGroups: StateFlow<List<OptionGroup>> = serverMenu?.optionGroups ?: menuRepository.optionGroups
+
+    /** 서버 메뉴를 받았는지. 서버를 쓰지 않으면 null */
+    val menuLoad: StateFlow<MenuLoad>? = serverMenu?.state
 
     private val dialog = MutableStateFlow<OrderDialog?>(null)
     private val undo = MutableStateFlow<UndoState?>(null)
@@ -213,6 +227,11 @@ class OrderViewModel(
     private var pollingBoard = false
     private var lastBoardSuccess = 0L
     private var nextHistoryPoll = 0L
+    private var nextMenuLoad = 0L
+    private var loadingMenu = false
+
+    /** 품절 변경을 보내고 답을 기다리는 것 */
+    private val savingSoldOut = mutableSetOf<String>()
     private var loadingHistory = false
 
     /** 서버가 한동안 주문 목록을 주지 않았다. 화면의 주문이 지금 것이 아닐 수 있다. */
@@ -363,8 +382,9 @@ class OrderViewModel(
             firstLoad = false
             onBoardReceived()
             slowness.cancel()
-            // 내역은 보드를 연 뒤에 받는다.
+            // 내역과 메뉴는 보드를 연 뒤에 받는다.
             refreshHistory()
+            loadMenu()
             val wasSlow = load.value == BoardLoad.SLOW
             load.value = BoardLoad.DONE
             if (wasSlow && connected.value) emit(OrderEvent.Reconnected)
@@ -469,24 +489,79 @@ class OrderViewModel(
     // ---- 메뉴 품절 (Figma 3.2.1) ----------------------------------------------------------
 
     /** 바로 저장한다. 품절로 바꾼 메뉴가 접수 대기에 있으면 알려준다. */
-    fun onSoldOutChange(menuName: String, soldOut: Boolean) {
+    fun onSoldOutChange(menuId: String, soldOut: Boolean) {
         if (blockedOffline(forOrders = false)) return
-        menuRepository.setSoldOut(menuName, soldOut)
-        if (!soldOut) return
+        val server = serverMenu
+        if (server == null) {
+            // 앱 안의 메뉴는 이름이 곧 식별자다.
+            menuRepository.setSoldOut(menuId, soldOut)
+            if (soldOut) warnPendingWith(menuId)
+            return
+        }
+        val name = menus.value.firstOrNull { it.id == menuId }?.name ?: return
+        sendSoldOut("menu:$menuId", { server.setMenuSoldOut(menuId, soldOut) }) {
+            if (soldOut) warnPendingWith(name)
+        }
+    }
+
+    private fun warnPendingWith(menuName: String) {
         val waiting = repository.orders.value.count { order ->
             order.status == OrderStatus.REQUESTED && order.lines.any { it.name == menuName }
         }
         if (waiting > 0) emit(OrderEvent.SoldOutInPendingOrders(waiting))
     }
 
-    fun onOptionSoldOutChange(optionName: String, soldOut: Boolean) {
+    fun onOptionSoldOutChange(optionId: String, soldOut: Boolean) {
         if (blockedOffline(forOrders = false)) return
-        menuRepository.setOptionSoldOut(optionName, soldOut)
+        val server = serverMenu ?: return menuRepository.setOptionSoldOut(optionId, soldOut)
+        sendSoldOut("option:$optionId", { server.setOptionSoldOut(optionId, null, soldOut) })
     }
 
-    fun onOptionMenuSoldOutChange(optionName: String, menuName: String, soldOut: Boolean) {
+    fun onOptionMenuSoldOutChange(optionId: String, menuName: String, soldOut: Boolean) {
         if (blockedOffline(forOrders = false)) return
-        menuRepository.setOptionSoldOutForMenu(optionName, menuName, soldOut)
+        val server = serverMenu
+            ?: return menuRepository.setOptionSoldOutForMenu(optionId, menuName, soldOut)
+        sendSoldOut("option:$optionId:$menuName", { server.setOptionSoldOut(optionId, menuName, soldOut) })
+    }
+
+    // ---- 서버 메뉴 ------------------------------------------------------------------------
+
+    /** 메뉴 탭을 열었거나 [다시 시도]를 눌렀다. */
+    fun onMenuOpened() = loadMenu()
+
+    private fun loadMenu() {
+        val server = serverMenu ?: return
+        if (loadingMenu || underMaintenance || !connected.value) return
+        loadingMenu = true
+        nextMenuLoad = clock() + HISTORY_POLL_MILLIS
+        viewModelScope.launch {
+            server.load()
+            loadingMenu = false
+        }
+    }
+
+    /** 서버가 받아들인 뒤에 목록이 바뀐다. 답이 올 때까지 같은 것은 다시 보내지 않는다. */
+    private fun sendSoldOut(key: String, request: suspend () -> Result<Unit>, onDone: () -> Unit = {}) {
+        if (!savingSoldOut.add(key)) return
+        viewModelScope.launch {
+            val result = request()
+            savingSoldOut.remove(key)
+            if (result.isSuccess) {
+                failedRequests.remove(key)
+                onDone()
+            } else {
+                failedRequests[key] = { sendSoldOut(key, request, onDone) }
+                emit(OrderEvent.SoldOutFailed(key))
+            }
+        }
+    }
+
+    /** 거절하며 고른 "오늘만 품절로 바꾸기"(F4) */
+    private fun soldOutAfterReject(menuNames: List<String>) {
+        val server = serverMenu ?: return
+        menus.value
+            .filter { it.name in menuNames && !it.soldOut }
+            .forEach { menu -> sendSoldOut("menu:${menu.id}", { server.setMenuSoldOut(menu.id, true) }) }
     }
 
     // ---- 메뉴·옵션 추가 · 수정 · 삭제 (Figma 3.2) --------------------------------------------
@@ -549,8 +624,23 @@ class OrderViewModel(
     }
 
     fun onCloseClick() {
-        if (store.value.status == StoreStatus.Closed || blockedOffline()) return
+        if (store.value.status == StoreStatus.Closed || blockedOffline() || showIfCloseBlocked()) return
         store.value = store.value.copy(dialog = StoreDialog.CloseConfirm)
+    }
+
+    /**
+     * 제조 중 · 픽업 대기가 하나라도 남아 있으면 마감할 수 없다. 접수 대기를 취소하기 전에 확인해서,
+     * 마감하지 못하는데 주문만 취소되는 일이 없게 한다.
+     */
+    private fun showIfCloseBlocked(): Boolean {
+        val unfinished = unfinishedCount()
+        if (unfinished == 0) return false
+        store.value = store.value.copy(dialog = StoreDialog.CloseBlocked(unfinished))
+        return true
+    }
+
+    private fun unfinishedCount(): Int = repository.orders.value.count {
+        it.status == OrderStatus.ACCEPTED || it.status == OrderStatus.READY
     }
 
     /** [마감하기]. 접수 대기가 남아 있으면 한 번 더 묻는다. */
@@ -562,6 +652,7 @@ class OrderViewModel(
     }
 
     private fun closeUnlessPending() {
+        if (showIfCloseBlocked()) return
         val waiting = repository.orders.value.count { it.status == OrderStatus.REQUESTED }
         if (waiting > 0) {
             store.value = store.value.copy(dialog = StoreDialog.CloseWithPending(waiting))
@@ -571,6 +662,7 @@ class OrderViewModel(
     }
 
     private fun close() {
+        if (showIfCloseBlocked()) return
         // 다시 시도할 때는 그 사이 접수 대기가 생겼을 수 있으므로 다시 확인한다.
         changeStore(RemoteStoreStatus.CLOSED, retry = ::closeUnlessPending) {
             store.value = StoreState(StoreStatus.Closed)
@@ -581,7 +673,7 @@ class OrderViewModel(
     fun onCancelPendingAndClose() {
         if (store.value.dialog !is StoreDialog.CloseWithPending) return
         store.value = store.value.copy(dialog = null)
-        if (blockedOffline()) return
+        if (blockedOffline() || showIfCloseBlocked()) return
         val waiting = repository.orders.value.filter { it.status == OrderStatus.REQUESTED }
         if (repository.isRemote) return rejectAllAndClose(waiting)
         viewModelScope.launch {
@@ -653,6 +745,8 @@ class OrderViewModel(
                 failedRequests.remove(STORE_RETRY_KEY)
                 autoReopenFailed = false
                 apply()
+            } else if (activeOrdersRemain(result.exceptionOrNull())) {
+                onServerRefusedClose(result.exceptionOrNull())
             } else {
                 autoReopenFailed = true
                 if (announceFailure) {
@@ -663,6 +757,24 @@ class OrderViewModel(
                 }
             }
         }
+    }
+
+    private fun activeOrdersRemain(error: Throwable?): Boolean =
+        (error as? ApiException.Rejected)?.code == ApiCode.ACTIVE_ORDERS_REMAIN
+
+    /** 화면에 아직 없던 주문이 서버에 있다. 최신 주문을 받은 뒤 무엇이 남았는지 알린다. */
+    private suspend fun onServerRefusedClose(error: Throwable?) {
+        if (repository.refresh()) onBoardReceived()
+        if (showIfCloseBlocked()) return
+        val waiting = repository.orders.value.count { it.status == OrderStatus.REQUESTED }
+        store.value = store.value.copy(
+            dialog = if (waiting > 0) {
+                StoreDialog.CloseWithPending(waiting)
+            } else {
+                val remaining = (error as? ApiException.Rejected)?.data?.get("activeOrderCount")?.asInt ?: 1
+                StoreDialog.CloseBlocked(remaining)
+            },
+        )
     }
 
     /** @return 서버의 상태를 알게 됐거나 서버를 쓰지 않으면 true */
@@ -745,10 +857,14 @@ class OrderViewModel(
         dialog.value = null
         if (blockedOffline() || showIfCanceledByCustomer(target.order.orderNo)) return
         if (repository.isRemote) {
-            // 환불은 서버가 거절과 함께 한다(F3). "오늘만 품절"은 품절 API를 연결할 때 보낸다(F4).
+            // 환불은 서버가 거절과 함께 한다(F3). "오늘만 품절"은 거절이 된 뒤에 보낸다(F4).
             val order = repository.get(target.order.orderNo) ?: return
+            val sellOut = if (reason == RejectReason.OUT_OF_STOCK) soldOutMenus else emptyList()
             if (order.status == OrderStatus.REQUESTED) {
-                send(order, OrderAction.Reject(reason)) { emit(OrderEvent.Rejected(order.pickupNo)) }
+                send(order, OrderAction.Reject(reason)) {
+                    emit(OrderEvent.Rejected(order.pickupNo))
+                    soldOutAfterReject(sellOut)
+                }
             }
             return
         }
@@ -782,6 +898,7 @@ class OrderViewModel(
         syncStoreIfDue()
         pollBoardIfDue()
         if (clock() >= nextHistoryPoll) refreshHistory()
+        if (clock() >= nextMenuLoad) loadMenu()
         // 서버 주문의 자동 취소와 환불은 서버가 한다(B3). 앱에서 취소한 것처럼 바꾸지 않는다.
         if (repository.isRemote) return
 
@@ -1198,6 +1315,7 @@ class OrderViewModel(
                     paymentGateway = FakePaymentGateway(),
                     menuRepository = InMemoryMenuRepository(MockMenus.initial, MockOptions.initial),
                     storeGateway = (this[APPLICATION_KEY] as OrmoApplication).storeGateway,
+                    serverMenu = (this[APPLICATION_KEY] as OrmoApplication).menuGateway,
                 )
             }
         }

@@ -12,7 +12,13 @@ data class MenuOption(
     val soldOut: Boolean = false,
     /** 전체 품절이 아닐 때, 이 옵션만 품절인 메뉴 이름 */
     val soldOutMenus: Set<String> = emptySet(),
-)
+    /** 이 옵션을 쓰는 메뉴 이름. null이면 그룹을 연결한 메뉴 전부 */
+    val menus: List<String>? = null,
+    /** 서버 옵션의 식별자. null이면 이름이 곧 식별자다. */
+    val key: String? = null,
+) {
+    val id: String get() = key ?: name
+}
 
 data class OptionGroup(
     val name: String,
@@ -20,6 +26,8 @@ data class OptionGroup(
     val options: List<MenuOption>,
     /** 고를 수 있는 최대 개수. null이면 표시하지 않는다. */
     val maxCount: Int? = null,
+    /** 서버에서 받은 그룹. 필수 여부와 추가 금액을 몰라 보이지 않는다. */
+    val partial: Boolean = false,
 )
 
 data class MenuItem(
@@ -37,7 +45,12 @@ data class MenuItem(
     val hidden: Boolean = false,
     /** 메뉴 사진(선택). 지금은 앱 캐시의 파일 경로, 서버를 붙이면 서버가 주는 값 */
     val photo: String? = null,
-)
+    /** 서버의 메뉴 번호. 있으면 서버 메뉴이며 가격 · 카테고리를 모른다(B18). */
+    val serverId: Long? = null,
+) {
+    /** 목록에서 메뉴를 가리키는 값 */
+    val id: String get() = serverId?.toString() ?: name
+}
 
 /** 이 옵션 그룹을 쓰는 메뉴 수 */
 fun List<MenuItem>.countUsing(groupName: String): Int = count { groupName in it.optionGroups }

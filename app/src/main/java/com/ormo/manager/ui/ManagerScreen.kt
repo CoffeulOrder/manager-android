@@ -43,6 +43,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import com.ormo.manager.R
+import com.ormo.manager.data.MenuLoad
 import com.ormo.manager.data.RefundBlock
 import com.ormo.manager.network.ServerConfig
 import com.ormo.manager.data.LocalMenuPhotoStore
@@ -325,6 +326,11 @@ fun ManagerScreen(
                     critical = true,
                     retryOrderNo = event.orderNo.takeIf { event.retryable },
                 )
+                is OrderEvent.SoldOutFailed -> showSnack(
+                    resources.getString(R.string.snackbar_sold_out_failed),
+                    critical = true,
+                    retryOrderNo = event.retryKey,
+                )
                 is OrderEvent.StoreChangeFailed -> showSnack(
                     event.serverMessage ?: resources.getString(R.string.snackbar_store_failed),
                     critical = true,
@@ -344,11 +350,11 @@ fun ManagerScreen(
     val shownSnacks = snacks.filterNot { (menuEditing || underMaintenance) && it.kind == SnackKind.STORE }
     // 저절로 사라지지 않는 알림만큼 목록의 아래를 비운다(잠깐 뜨는 알림에는 버튼이 움직이지 않는다).
     val persistentSnackHeight = SNACK_SLOT * shownSnacks.count { it.kind.millis == null }
-    // 마감 안내만 길어서 주문 보드의 둘째 열(제조중)까지 걸친다.
-    val reachesSecondColumn = state.storeStatus == StoreStatus.Closed &&
-        shownSnacks.any { it.kind == SnackKind.STORE }
 
     val notReadyMessage = stringResource(R.string.not_ready_yet)
+    val menuEditUnavailable = stringResource(R.string.snackbar_menu_edit_unavailable)
+    val menuLoad = viewModel.menuLoad?.collectAsStateWithLifecycle()?.value
+    LaunchedEffect(tab) { if (tab == ManagerTab.MENU) viewModel.onMenuOpened() }
     val menuLockedMessage = stringResource(R.string.menu_locked_while_open)
     val noCameraMessage = stringResource(R.string.photo_no_camera)
 
@@ -461,6 +467,13 @@ fun ManagerScreen(
                             )
                         } else if (tab == ManagerTab.MENU) {
                             MenuScreen(
+                                server = menuLoad?.let { load ->
+                                    ServerMenuView(
+                                        load = load,
+                                        onRetry = viewModel::onMenuOpened,
+                                        onEditUnavailable = { showSnack(menuEditUnavailable, critical = true) },
+                                    )
+                                },
                                 bottomInset = persistentSnackHeight,
                                 menus = menus,
                                 optionGroups = optionGroups,
@@ -513,7 +526,6 @@ fun ManagerScreen(
                                 offline = state.offline,
                                 load = state.load,
                                 pendingInset = persistentSnackHeight,
-                                preparingInset = if (reachesSecondColumn) persistentSnackHeight else 0.dp,
                             )
                         }
                     }
@@ -694,14 +706,18 @@ fun ManagerScreen(
             onConfirm = viewModel::onCancelPendingAndClose,
             onDismiss = viewModel::onStoreDialogDismiss,
         )
+        is StoreDialog.CloseBlocked -> CloseBlockedDialog(
+            count = storeDialog.count,
+            onConfirm = viewModel::onStoreDialogDismiss,
+        )
         null -> Unit
     }
 
     when (val dialog = state.dialog) {
         is OrderDialog.Reject -> RejectDialog(
             order = dialog.order,
-            // 품절 API를 연결하면 항상 보인다.
-            offerSoldOut = !ServerConfig.USE_SERVER,
+            // 서버 메뉴를 받지 못했으면 품절을 바꿀 수 없다.
+            offerSoldOut = menuLoad == null || menuLoad == MenuLoad.LOADED,
             onConfirm = viewModel::onRejectConfirm,
             onDismiss = viewModel::onDialogDismiss,
         )

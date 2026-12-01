@@ -59,7 +59,7 @@ class ServerStoreGatewayTest {
     }
 
     @Test
-    fun change_sendsForceOnlyWhenClosing() = runBlocking {
+    fun change_neverForces() = runBlocking {
         repeat(3) { respond(200, """{"code":"SUCCESS","data":{"storeId":3}}""") }
 
         RemoteStoreStatus.entries.forEach { assertTrue(gateway.changeStatus(it).isSuccess) }
@@ -70,7 +70,7 @@ class ServerStoreGatewayTest {
             listOf(
                 """{"status":"OPEN","force":false}""",
                 """{"status":"PAUSED","force":false}""",
-                """{"status":"CLOSED","force":true}""",
+                """{"status":"CLOSED","force":false}""",
             ),
             sent.map { it.body.readUtf8() },
         )
