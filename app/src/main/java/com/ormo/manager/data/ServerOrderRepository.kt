@@ -33,6 +33,8 @@ private data class BoardItem(
     val acceptedAt: OffsetDateTime?,
     val readyAt: OffsetDateTime?,
     val totalAmount: Int?,
+    val requestDeadlineAt: OffsetDateTime?,
+    val cleanupAvailableAt: OffsetDateTime?,
 )
 
 private data class BoardLine(val menuName: String?, val options: List<String?>?, val quantity: Int?)
@@ -99,6 +101,7 @@ private fun refundReasonText(reason: RefundReason, memo: String): String = when 
 private data class ActionResponse(
     val acceptedAt: OffsetDateTime?,
     val readyAt: OffsetDateTime?,
+    val cleanupAvailableAt: OffsetDateTime?,
     val completedAt: OffsetDateTime?,
     val rejectedAt: OffsetDateTime?,
     val unclaimedAt: OffsetDateTime?,
@@ -173,6 +176,7 @@ class ServerOrderRepository(
 
     /** 태블릿 시계 - 서버 시계 */
     private var offset = 0L
+    private var latestBoardTime: Long? = null
 
     /** 처리에 성공한 횟수. 그 전에 물어본 목록은 늦게 와도 버린다. */
     private var applied = 0
@@ -188,6 +192,8 @@ class ServerOrderRepository(
         val id = storeId()
         if (id != loadedStore) {
             loadedStore = id
+            offset = 0
+            latestBoardTime = null
             state.value = emptyList()
         }
     }
@@ -203,19 +209,24 @@ class ServerOrderRepository(
         ).getOrNull()?.data ?: return false
         val serverNow = board.serverTime?.toInstant()?.toEpochMilli() ?: return false
         val items = board.orders ?: return false
-        offset = clock() - serverNow
+        val lastBoardTime = latestBoardTime
+        if (lastBoardTime != null && serverNow < lastBoardTime) return false
+        val nextOffset = if (serverNow == lastBoardTime) offset else clock() - serverNow
 
         val previous = state.value.associateBy { it.orderNo }
-        val active = items.mapNotNull { it?.toOrder(previous[it.orderId.toString()], offset) }
+        val active = items.mapNotNull { it?.toOrder(previous[it.orderId.toString()], nextOffset) }
         val activeNos = active.map { it.orderNo }.toSet()
         val gone = state.value.filter { it.status.isOnBoard && it.orderNo !in activeNos }
-        val settled = settle(id, gone, offset)
+        val settled = settle(id, gone, nextOffset)
         // 묻는 동안 다른 매장으로 다시 로그인했으면 버린다.
         if (id != loadedStore) return false
         // 묻는 동안 처리한 것이 있으면 처리 전 목록일 수 있다. 다음 차례에 다시 받는다.
         if (appliedBefore != applied) return true
+        if (latestBoardTime?.let { it > serverNow } == true) return true
 
         val closed = state.value.filter { !it.status.isOnBoard && it.orderNo !in activeNos }
+        offset = nextOffset
+        latestBoardTime = serverNow
         state.value = closed + settled + active
         return true
     }
@@ -229,8 +240,9 @@ class ServerOrderRepository(
             "READY" -> OrderStatus.READY
             else -> return null
         }
-        // 시각은 처음 받은 값을 지켜 남은 시간이 통신 지연만큼 흔들리지 않게 한다.
-        val createdAt = known?.createdAt ?: placedAt?.local(offset) ?: clock()
+        val serverPlacedAt = placedAt?.local(offset)
+        val createdAt = serverPlacedAt ?: known?.createdAt ?: clock()
+        val serverDeadline = requestDeadlineAt?.toInstant()?.toEpochMilli() ?: known?.serverRequestDeadlineAt
         return Order(
             orderNo = number,
             pickupNo = pickupNo ?: 0,
@@ -241,10 +253,15 @@ class ServerOrderRepository(
             },
             totalPrice = totalAmount ?: known?.totalPrice ?: 0,
             status = appStatus,
-            acceptedAt = known?.acceptedAt ?: acceptedAt?.local(offset),
-            readyAt = known?.readyAt ?: readyAt?.local(offset),
+            acceptedAt = acceptedAt?.local(offset) ?: known?.acceptedAt,
+            readyAt = readyAt?.local(offset) ?: known?.readyAt,
             createdAt = createdAt,
             updatedAt = known?.takeIf { it.status == appStatus }?.updatedAt ?: clock(),
+            requestDeadlineAt = serverDeadline?.plus(offset),
+            cleanupAvailableAt = cleanupAvailableAt?.local(offset) ?: known?.cleanupAvailableAt,
+            serverRequestDeadlineAt = serverDeadline,
+            requestExpiredByServer = known?.requestExpiredByServer == true &&
+                known.serverRequestDeadlineAt == serverDeadline,
         )
     }
 
@@ -284,7 +301,7 @@ class ServerOrderRepository(
                 orders.mapNotNull { order ->
                     history[order.orderNo]?.let { item ->
                         // 두 목록 사이에 바뀌는 중이면 그대로 둔다.
-                        if (item.status in ACTIVE_STATUSES) order else item.toEnded(order.orderNo, order)
+                        if (item.status in ACTIVE_STATUSES) order else item.toEnded(order.orderNo, order, offset)
                     }
                 }
             }
@@ -311,7 +328,7 @@ class ServerOrderRepository(
     }
 
     /** 끝난 주문. [known]은 앱이 알고 있던 모습이며 서버가 주지 않는 값을 여기서 채운다. */
-    private fun HistoryItem.toEnded(orderNo: String, known: Order?): Order? {
+    private fun HistoryItem.toEnded(orderNo: String, known: Order?, offset: Long = this@ServerOrderRepository.offset): Order? {
         val end = endedStatus(status) ?: return null
         // 환불을 요청해 둔 주문은 서버에서 끝나기 전까지 원래 상태로 온다.
         if (known?.status == OrderStatus.REFUNDED && known.refundPending &&
@@ -341,7 +358,7 @@ class ServerOrderRepository(
             updatedAt = same?.updatedAt ?: clock(),
             acceptedAt = known?.acceptedAt ?: acceptedAt?.local(offset),
             readyAt = known?.readyAt ?: readyAt?.local(offset),
-            closedAt = same?.closedAt ?: closedAt,
+            closedAt = closedAt,
             closedAs = if (end == OrderStatus.REFUNDED) {
                 known?.closedAs ?: if (completedAt != null) OrderStatus.COMPLETED else OrderStatus.NO_SHOW
             } else {
@@ -350,6 +367,9 @@ class ServerOrderRepository(
             refundedAt = known?.refundedAt ?: refundedAt?.local(offset),
             // 목록과 내역에는 환불 상태가 없다. 확인하기 전에는 끝났다고 말하지 않는다.
             refundPending = end in REFUNDING_STATUSES && (same?.refundPending ?: true),
+            requestDeadlineAt = known?.requestDeadlineAt,
+            serverRequestDeadlineAt = known?.serverRequestDeadlineAt,
+            requestExpiredByServer = known?.requestExpiredByServer == true,
         )
     }
 
@@ -480,6 +500,24 @@ class ServerOrderRepository(
                 applyCanceled(orderNo, OrderStatus.AUTO_CANCELED)
                 return ActionResult.AutoCanceled
             }
+            "REJECTED" -> {
+                applyCanceled(orderNo, OrderStatus.REJECTED)
+                return ActionResult.RejectedByStore
+            }
+            "REQUESTED" -> {
+                val deadline = rejected.data?.get("requestDeadlineAt")?.takeIf { it.isJsonPrimitive }
+                    ?.asString?.let { runCatching { OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull() }
+                if (deadline != null) {
+                    change(orderNo) { order ->
+                        order.copy(
+                            requestDeadlineAt = deadline + offset,
+                            serverRequestDeadlineAt = deadline,
+                            requestExpiredByServer = true,
+                        )
+                    }
+                    return ActionResult.RequestExpired
+                }
+            }
         }
         return ActionResult.Failed(toldByServer(rejected))
     }
@@ -533,7 +571,11 @@ class ServerOrderRepository(
                     status = OrderStatus.ACCEPTED,
                     acceptedAt = local(response?.acceptedAt),
                 )
-                OrderAction.Ready -> order.copy(status = OrderStatus.READY, readyAt = local(response?.readyAt))
+                OrderAction.Ready -> order.copy(
+                    status = OrderStatus.READY,
+                    readyAt = response?.readyAt?.local(offset),
+                    cleanupAvailableAt = response?.cleanupAvailableAt?.local(offset),
+                )
                 OrderAction.Complete -> {
                     val at = local(response?.completedAt)
                     order.copy(status = OrderStatus.COMPLETED, closedAt = at, closedAs = OrderStatus.COMPLETED)

@@ -3,6 +3,11 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
+val realBackend = providers.gradleProperty("ormo.realBackend").orElse("false").get()
+require(realBackend == "true" || realBackend == "false") {
+    "ormo.realBackend must be true or false."
+}
+
 android {
     namespace = "com.ormo.manager"
     // 최신 AndroidX(Compose 1.12 / Lifecycle 2.11)가 compileSdk 37 이상을 요구한다.
@@ -16,6 +21,7 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+        buildConfigField("boolean", "USE_REAL_BACKEND", realBackend)
     }
 
     buildTypes {
@@ -30,6 +36,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 }

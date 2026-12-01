@@ -25,10 +25,9 @@ import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.data.TransitionResult
 import com.ormo.manager.domain.businessDayStartOf
-import com.ormo.manager.domain.AUTO_CANCEL_MILLIS
 import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.OptionGroup
-import com.ormo.manager.domain.NO_SHOW_MILLIS
+import com.ormo.manager.domain.isPickupOverdue
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.domain.OrderTransitions
@@ -160,6 +159,10 @@ sealed interface OrderEvent {
 
     /** 접수 대기를 고객이 취소했다. 환불은 서버가 하므로 매장에서 할 일은 없다. */
     data class CustomerCanceled(val pickupNo: Int) : OrderEvent
+
+    data class RejectedElsewhere(val pickupNo: Int) : OrderEvent
+
+    data class RequestDeadlinePassed(val pickupNo: Int) : OrderEvent
 
     /** 환불을 요청했고 아직 끝나지 않았다. */
     data class RefundProcessing(val pickupNo: Int, val amount: Int) : OrderEvent
@@ -300,6 +303,7 @@ class OrderViewModel(
                 // 앱 안의 자동 취소는 처리한 곳에서 알린다. 서버의 것은 여기서 알린다.
                 if (repository.isRemote) {
                     ended.filter { it.status == OrderStatus.AUTO_CANCELED }.forEach(::onAutoCanceledByServer)
+                    ended.filter { it.status == OrderStatus.REJECTED }.forEach(::onRejectedElsewhere)
                 }
             }
         }
@@ -444,6 +448,12 @@ class OrderViewModel(
             dialog.value = OrderDialog.Expired(order)
         }
         emit(OrderEvent.AutoCanceled(order.pickupNo))
+    }
+
+    private fun onRejectedElsewhere(order: Order) {
+        markSeen(order.orderNo)
+        if ((dialog.value as? OrderDialog.Reject)?.order?.orderNo == order.orderNo) dialog.value = null
+        emit(OrderEvent.RejectedElsewhere(order.pickupNo))
     }
 
     // ---- 오늘 내역 (서버) ------------------------------------------------------------------
@@ -814,7 +824,6 @@ class OrderViewModel(
         if (showIfCanceledByCustomer(orderNo)) return
         val order = repository.get(orderNo) ?: return
         if (repository.isRemote) {
-            // 시간이 지났어도 수락을 보낸다. 서버가 이미 취소했으면 서버가 알려준다.
             if (order.status == OrderStatus.REQUESTED) {
                 send(order, OrderAction.Accept) { emit(OrderEvent.Accepted(order.pickupNo)) }
             }
@@ -836,6 +845,10 @@ class OrderViewModel(
         if (showIfCanceledByCustomer(orderNo)) return
         val order = repository.get(orderNo) ?: return
         if (!OrderTransitions.canTransition(order.status, OrderStatus.REJECTED)) return
+        if (repository.isRemote && !canRespondToRequest(order)) {
+            refreshAfterDeadline(order)
+            return
+        }
         dialog.value = OrderDialog.Reject(order)
         if (repository.isRemote && order.totalPrice == 0) fillAmount(orderNo)
     }
@@ -878,7 +891,7 @@ class OrderViewModel(
         )
     }
 
-    /** 화면에서 1초마다 부른다. 5분이 지난 접수 대기를 자동 취소하고, 2분 전에 한 번 알린다. */
+    /** 접수 기한이 임박하면 한 번 알린다. 데모 주문의 기한이 지나면 앱에서 취소한다. */
     fun onTick() {
         if (underMaintenance) return
         // 끊겨 있으면 자동으로 열거나 취소(환불)하지 않는다. 남은 시간 알림은 그대로 울린다.
@@ -887,8 +900,10 @@ class OrderViewModel(
         if (load.value != BoardLoad.DONE) return
 
         repository.orders.value
-            .filter { it.status == OrderStatus.REQUESTED && !isExpired(it) && it.orderNo !in warnedAutoCancel }
-            .filter { it.createdAt + AUTO_CANCEL_MILLIS - clock() <= AUTO_CANCEL_WARNING_MILLIS }
+            .filter { it.status == OrderStatus.REQUESTED && it.orderNo !in warnedAutoCancel }
+            .filter { order ->
+                order.requestRemainingMillis(clock())?.let { it in 1..AUTO_CANCEL_WARNING_MILLIS } == true
+            }
             .forEach {
                 warnedAutoCancel += it.orderNo
                 emit(OrderEvent.AutoCancelSoon(it.pickupNo))
@@ -958,7 +973,16 @@ class OrderViewModel(
         var result: ActionResult = ActionResult.Done
         var remaining = actions
         while (result == ActionResult.Done && remaining.isNotEmpty()) {
-            result = repository.send(orderNo, remaining.first())
+            val action = remaining.first()
+            val latest = repository.get(orderNo)
+            result = if (
+                (action == OrderAction.Accept || action is OrderAction.Reject) &&
+                latest?.status == OrderStatus.REQUESTED && !canRespondToRequest(latest)
+            ) {
+                ActionResult.RequestExpired
+            } else {
+                repository.send(orderNo, action)
+            }
             if (result == ActionResult.Done) remaining = remaining.drop(1)
         }
         val current = repository.get(orderNo)
@@ -977,6 +1001,16 @@ class OrderViewModel(
                 failedRequests.remove(orderNo)
                 dialog.value = OrderDialog.CustomerCanceled(canceled)
             }
+            result == ActionResult.RejectedByStore -> {
+                waitingOrderNos = waitingOrderNos - orderNo
+                failedRequests.remove(orderNo)
+                onRejectedElsewhere(current ?: order)
+                nextBoardPoll = 0
+            }
+            result == ActionResult.RequestExpired -> {
+                failedRequests.remove(orderNo)
+                refreshAfterDeadline(order)
+            }
             failed != null -> {
                 val left = remaining.toTypedArray()
                 failedRequests[orderNo] = {
@@ -987,16 +1021,24 @@ class OrderViewModel(
                 nextBoardPoll = 0
             }
             else -> {
+                waitingOrderNos = waitingOrderNos - orderNo
                 failedRequests.remove(orderNo)
                 onDone()
             }
         }
         sending.remove(orderNo)
         sendingReady.value = sendingReady.value - orderNo
-        return failed == null
+        return failed == null && result != ActionResult.RequestExpired
     }
 
-    private fun isExpired(order: Order) = clock() - order.createdAt >= AUTO_CANCEL_MILLIS
+    private fun canRespondToRequest(order: Order) = (order.requestRemainingMillis(clock()) ?: 0L) > 0L
+
+    private fun isExpired(order: Order) = order.requestRemainingMillis(clock()) == 0L
+
+    private fun refreshAfterDeadline(order: Order) {
+        if (order.requestDeadlineAt != null) emit(OrderEvent.RequestDeadlinePassed(order.pickupNo))
+        nextBoardPoll = 0
+    }
 
     private fun autoCancel(order: Order) {
         cancelPaymentThenTransition(
@@ -1088,7 +1130,7 @@ class OrderViewModel(
         if (blockedOffline()) return
         if (repository.isRemote) {
             val order = repository.get(target.order.orderNo) ?: return
-            if (order.status == OrderStatus.READY) {
+            if (canMarkNoShow(order)) {
                 send(order, OrderAction.Cleanup) { emit(OrderEvent.NoShowed(order.pickupNo)) }
             }
             return
@@ -1098,11 +1140,8 @@ class OrderViewModel(
         }
     }
 
-    private fun canMarkNoShow(order: Order): Boolean {
-        val readyAt = order.readyAt ?: return false
-        return OrderTransitions.canTransition(order.status, OrderStatus.NO_SHOW) &&
-            clock() - readyAt >= NO_SHOW_MILLIS
-    }
+    private fun canMarkNoShow(order: Order): Boolean =
+        OrderTransitions.canTransition(order.status, OrderStatus.NO_SHOW) && order.isPickupOverdue(clock())
 
     // ---- 환불 (픽업 완료 · 미수령, 전액) ----------------------------------------------------
 

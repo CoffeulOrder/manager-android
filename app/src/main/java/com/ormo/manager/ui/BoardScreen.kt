@@ -53,8 +53,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.ormo.manager.R
-import com.ormo.manager.domain.AUTO_CANCEL_MILLIS
-import com.ormo.manager.domain.NO_SHOW_MILLIS
+import com.ormo.manager.domain.isPickupOverdue
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.domain.elapsedMinutes
@@ -235,17 +234,23 @@ private fun PendingCard(order: Order, now: Long, actions: BoardActions, offline:
         ) {}
         return
     }
-    val remaining = (order.createdAt + AUTO_CANCEL_MILLIS - now).coerceIn(0L, AUTO_CANCEL_MILLIS)
+    val remaining = order.requestRemainingMillis(now)
+    val canRespond = (remaining ?: 0) > 0
     OrderCard(
         order = order,
-        statusText = stringResource(R.string.auto_cancel_in, formatCountdown(remaining)),
-        statusColor = if (remaining <= ALERT_REMAINING_MILLIS) OrmoColors.TextDanger else OrmoColors.TextBrand,
+        statusText = when {
+            remaining == null -> stringResource(R.string.order_time_unavailable)
+            remaining == 0L -> stringResource(R.string.order_auto_cancel_pending)
+            else -> stringResource(R.string.auto_cancel_in, formatCountdown(remaining))
+        },
+        statusColor = if ((remaining ?: 0) <= ALERT_REMAINING_MILLIS) OrmoColors.TextDanger else OrmoColors.TextBrand,
     ) {
         ActionButton(
             text = stringResource(R.string.action_reject),
             description = cardAction(order, R.string.action_reject),
             tone = ButtonTone.NEUTRAL_WEAK,
             onClick = { actions.onReject(order.orderNo) },
+            enabled = canRespond,
             dimmed = offline,
             modifier = Modifier.weight(1f),
         )
@@ -254,6 +259,7 @@ private fun PendingCard(order: Order, now: Long, actions: BoardActions, offline:
             description = cardAction(order, R.string.action_accept),
             tone = ButtonTone.BRAND,
             onClick = { actions.onAccept(order.orderNo) },
+            enabled = canRespond,
             dimmed = offline,
             modifier = Modifier.weight(1f),
         )
@@ -289,7 +295,7 @@ private fun PreparingCard(order: Order, now: Long, actions: BoardActions, offlin
 private fun ReadyCard(order: Order, now: Long, actions: BoardActions, offline: Boolean) {
     // 조리 완료 시각을 모르면(B6) 경과 시간과 [정리하기]를 보이지 않는다.
     val readyAt = order.readyAt
-    val overdue = readyAt != null && now - readyAt >= NO_SHOW_MILLIS
+    val overdue = order.isPickupOverdue(now)
     val minutes = readyAt?.let { elapsedMinutes(it, now).toInt() }
     OrderCard(
         order = order,

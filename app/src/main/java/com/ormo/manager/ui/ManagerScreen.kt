@@ -92,6 +92,7 @@ fun ManagerScreen(
     val allOrders by viewModel.allOrders.collectAsStateWithLifecycle()
     val pin by pinViewModel.uiState.collectAsStateWithLifecycle()
     val businessHours by settingsViewModel.businessHours.collectAsStateWithLifecycle()
+    val pickupHold by settingsViewModel.pickupHold.collectAsStateWithLifecycle()
     val optionGroups by viewModel.optionGroups.collectAsStateWithLifecycle()
     val service by serviceViewModel.uiState.collectAsStateWithLifecycle()
     val salesLoad by salesViewModel.uiState.collectAsStateWithLifecycle()
@@ -99,6 +100,9 @@ fun ManagerScreen(
     var wasUnderMaintenance by rememberSaveable { mutableStateOf(false) }
 
     var tab by rememberSaveable { mutableStateOf(ManagerTab.ORDERS) }
+    LaunchedEffect(tab, state.offline) {
+        if (tab == ManagerTab.SETTINGS && !state.offline) settingsViewModel.loadPickupHold()
+    }
     val tabStates = rememberSaveableStateHolder()
     var selectedOrderNo by rememberSaveable { mutableStateOf<String?>(null) }
     var snacks by remember { mutableStateOf(emptyList<Snack>()) }
@@ -296,6 +300,12 @@ fun ManagerScreen(
                     resources.getString(R.string.snackbar_customer_canceled, event.pickupNo),
                     critical = true,
                 )
+                is OrderEvent.RejectedElsewhere -> showSnack(
+                    resources.getString(R.string.snackbar_rejected_elsewhere, event.pickupNo),
+                )
+                is OrderEvent.RequestDeadlinePassed -> showSnack(
+                    resources.getString(R.string.snackbar_request_deadline_passed, event.pickupNo),
+                )
                 is OrderEvent.BlockedOffline -> showOfflineBlocked(event.forOrders)
                 OrderEvent.Reconnected -> showSnack(resources.getString(R.string.snackbar_reconnected))
                 is OrderEvent.RefundProcessing -> showSnack(
@@ -450,6 +460,17 @@ fun ManagerScreen(
                         onChangePassword = loginViewModel::openPasswordChange,
                         onChangePin = pinViewModel::requestChange,
                         onLogout = onLogout,
+                        pickupHold = pickupHold.takeIf { settingsViewModel.supportsPickupHold },
+                        onRetryPickupHold = {
+                            if (state.offline) showOfflineBlocked(forOrders = false) else settingsViewModel.loadPickupHold()
+                        },
+                        onSavePickupHold = { minutes, days, onSaved ->
+                            if (state.offline) {
+                                showOfflineBlocked(forOrders = false)
+                            } else {
+                                settingsViewModel.savePickupHold(minutes, days, onSaved)
+                            }
+                        },
                     )
                 } else {
                     // 탭을 옮겨 다녀와도 탭마다 고른 값과 스크롤 위치는 그대로 둔다(Figma 1.2.2).

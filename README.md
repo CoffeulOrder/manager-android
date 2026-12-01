@@ -139,7 +139,7 @@
 
 ### 통신 기반
 - `network/ApiClient.kt`: 요청을 보내고 공통 응답을 풉니다. 실패는 `ApiException`(서버 거절 / 응답 없음 / 읽을 수 없는 응답)입니다.
-- `network/ServerConfig.kt`: 서버 주소(HTTPS)와 서버 사용 스위치(`USE_SERVER`). 키와 비밀값은 앱에 두지 않습니다.
+- `network/ServerConfig.kt`: 서버 주소(HTTPS)와 빌드에서 정한 서버 사용 설정(`USE_SERVER`). 키와 비밀값은 앱에 두지 않습니다.
 - **서버를 부르는 것은 로그인·토큰 갱신·로그아웃·영업 상태·주문 조회·주문 처리·환불·메뉴 품절·점검과 업데이트 확인뿐이고,
   그것도 스위치를 켰을 때만입니다.**
 
@@ -152,7 +152,7 @@
 - 거절·환불은 "결제 취소 성공 → 상태 변경" 순서입니다.
 
 ### 로그인 연동
-**켜는 법:** 백엔드에서 직원 테스트 계정을 받은 뒤 `network/ServerConfig.kt`의 `USE_SERVER`를 `true`로 바꿔 실행합니다.
+**켜는 법:** `./gradlew -Pormo.realBackend=true :app:assembleDebug`로 빌드한 뒤 직원 테스트 계정으로 로그인합니다. 속성을 생략하면 데모 모드로 빌드됩니다.
 
 - 인터페이스: `auth/AuthGateway.kt` — `login`, `changePassword`(첫 로그인), `changePasswordWithCurrent`(설정), `logout`.
   `login`은 `Success(firstLogin)` / `Rejected` / `Locked(retryAfterSeconds)`를 돌려주고, 통신 오류는 `Result.failure`입니다.
@@ -267,7 +267,7 @@
 
 ## 출시 전 확인할 것
 - [ ] 서버 연동(위 항목). 특히 결제 취소
-- [ ] `ServerConfig.USE_SERVER`를 `true`로
+- [ ] 빌드에 `-Pormo.realBackend=true` 지정
 - [ ] 임시 코드 제거: `auth/FakeAuthGateway.kt`, `payment/FakePaymentGateway.kt`, `data/MockOrders.kt`, `data/MockSales.kt`,
       메뉴 초기값, `OrderViewModel`의 `addTestOrder()`·`cancelByCustomerForTest()`, `InMemoryServiceStatusSource`와 테스트 버튼 3개(지금도 release 빌드에는 안 보임)
 - [ ] 사업자 정보 자리표시자 채우기
