@@ -53,7 +53,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.ormo.manager.R
-import com.ormo.manager.domain.AUTO_CANCEL_MILLIS
 import com.ormo.manager.domain.isPickupOverdue
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderStatus
@@ -235,7 +234,7 @@ private fun PendingCard(order: Order, now: Long, actions: BoardActions, offline:
         ) {}
         return
     }
-    val remaining = order.requestDeadlineAt?.let { (it - now).coerceIn(0L, AUTO_CANCEL_MILLIS) }
+    val remaining = order.requestRemainingMillis(now)
     val canRespond = (remaining ?: 0) > 0
     OrderCard(
         order = order,

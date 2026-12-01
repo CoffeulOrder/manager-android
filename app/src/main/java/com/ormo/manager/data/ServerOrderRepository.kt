@@ -1,6 +1,5 @@
 package com.ormo.manager.data
 
-import com.ormo.manager.domain.AUTO_CANCEL_MILLIS
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderLine
 import com.ormo.manager.domain.OrderStatus
@@ -243,6 +242,7 @@ class ServerOrderRepository(
         }
         val serverPlacedAt = placedAt?.local(offset)
         val createdAt = serverPlacedAt ?: known?.createdAt ?: clock()
+        val serverDeadline = requestDeadlineAt?.toInstant()?.toEpochMilli() ?: known?.serverRequestDeadlineAt
         return Order(
             orderNo = number,
             pickupNo = pickupNo ?: 0,
@@ -257,10 +257,11 @@ class ServerOrderRepository(
             readyAt = readyAt?.local(offset) ?: known?.readyAt,
             createdAt = createdAt,
             updatedAt = known?.takeIf { it.status == appStatus }?.updatedAt ?: clock(),
-            requestDeadlineAt = requestDeadlineAt?.local(offset)
-                ?: serverPlacedAt?.plus(AUTO_CANCEL_MILLIS)
-                ?: known?.requestDeadlineAt,
+            requestDeadlineAt = serverDeadline?.plus(offset),
             cleanupAvailableAt = cleanupAvailableAt?.local(offset) ?: known?.cleanupAvailableAt,
+            serverRequestDeadlineAt = serverDeadline,
+            requestExpiredByServer = known?.requestExpiredByServer == true &&
+                known.serverRequestDeadlineAt == serverDeadline,
         )
     }
 
@@ -366,6 +367,9 @@ class ServerOrderRepository(
             refundedAt = known?.refundedAt ?: refundedAt?.local(offset),
             // 목록과 내역에는 환불 상태가 없다. 확인하기 전에는 끝났다고 말하지 않는다.
             refundPending = end in REFUNDING_STATUSES && (same?.refundPending ?: true),
+            requestDeadlineAt = known?.requestDeadlineAt,
+            serverRequestDeadlineAt = known?.serverRequestDeadlineAt,
+            requestExpiredByServer = known?.requestExpiredByServer == true,
         )
     }
 
@@ -502,11 +506,14 @@ class ServerOrderRepository(
             }
             "REQUESTED" -> {
                 val deadline = rejected.data?.get("requestDeadlineAt")?.takeIf { it.isJsonPrimitive }
-                    ?.asString?.let { runCatching { OffsetDateTime.parse(it).local(offset) }.getOrNull() }
+                    ?.asString?.let { runCatching { OffsetDateTime.parse(it).toInstant().toEpochMilli() }.getOrNull() }
                 if (deadline != null) {
-                    val now = clock()
                     change(orderNo) { order ->
-                        order.copy(requestDeadlineAt = minOf(deadline, now))
+                        order.copy(
+                            requestDeadlineAt = deadline + offset,
+                            serverRequestDeadlineAt = deadline,
+                            requestExpiredByServer = true,
+                        )
                     }
                     return ActionResult.RequestExpired
                 }

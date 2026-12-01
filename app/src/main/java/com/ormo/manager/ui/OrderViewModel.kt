@@ -891,7 +891,7 @@ class OrderViewModel(
         )
     }
 
-    /** 화면에서 1초마다 부른다. 5분이 지난 접수 대기를 자동 취소하고, 2분 전에 한 번 알린다. */
+    /** 접수 기한이 임박하면 한 번 알린다. 데모 주문의 기한이 지나면 앱에서 취소한다. */
     fun onTick() {
         if (underMaintenance) return
         // 끊겨 있으면 자동으로 열거나 취소(환불)하지 않는다. 남은 시간 알림은 그대로 울린다.
@@ -902,7 +902,7 @@ class OrderViewModel(
         repository.orders.value
             .filter { it.status == OrderStatus.REQUESTED && it.orderNo !in warnedAutoCancel }
             .filter { order ->
-                order.requestDeadlineAt?.let { it - clock() in 1..AUTO_CANCEL_WARNING_MILLIS } == true
+                order.requestRemainingMillis(clock())?.let { it in 1..AUTO_CANCEL_WARNING_MILLIS } == true
             }
             .forEach {
                 warnedAutoCancel += it.orderNo
@@ -1031,9 +1031,9 @@ class OrderViewModel(
         return failed == null && result != ActionResult.RequestExpired
     }
 
-    private fun canRespondToRequest(order: Order) = order.requestDeadlineAt?.let { clock() < it } == true
+    private fun canRespondToRequest(order: Order) = (order.requestRemainingMillis(clock()) ?: 0L) > 0L
 
-    private fun isExpired(order: Order) = order.requestDeadlineAt?.let { clock() >= it } == true
+    private fun isExpired(order: Order) = order.requestRemainingMillis(clock()) == 0L
 
     private fun refreshAfterDeadline(order: Order) {
         if (order.requestDeadlineAt != null) emit(OrderEvent.RequestDeadlinePassed(order.pickupNo))
