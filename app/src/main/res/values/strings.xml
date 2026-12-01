@@ -221,6 +221,7 @@
     <string name="sales_cups">%1$,d잔</string>
     <string name="sales_refund_value">%1$d건 · %2$s</string>
     <string name="sales_date_day">%1$d월 %2$d일 %3$s요일</string>
+    <string name="sales_open_day">%1$s %2$s, 일간 보기</string>
     <string name="sales_date_week">%1$d월 %2$d일 – %3$d일</string>
     <string name="sales_date_week_across">%1$d월 %2$d일 – %3$d월 %4$d일</string>
     <string name="sales_date_month">%1$d년 %2$d월</string>
@@ -271,6 +272,11 @@
     <string name="dialog_delete_menu_body">잠시 팔지 않을 거라면 ‘고객에게 보이기’를\n꺼 주세요</string>
     <string name="action_delete">삭제하기</string>
     <string name="snackbar_menu_deleted">%1$s 메뉴를 삭제했어요</string>
+    <string name="snackbar_menu_saved">%1$s 메뉴를 저장했어요</string>
+    <string name="snackbar_menu_added">%1$s 메뉴를 추가했어요</string>
+    <string name="snackbar_menu_linked">%1$s에 옵션 %2$d개를 연결했어요</string>
+    <string name="snackbar_menu_unlinked">%1$s의 옵션 연결을 모두 해제했어요</string>
+    <string name="snackbar_option_added">%1$s 옵션을 추가했어요</string>
     <string name="link_title">%1$s 옵션</string>
     <string name="link_new_option">새 옵션 만들기</string>
     <string name="link_apply">연결하기</string>

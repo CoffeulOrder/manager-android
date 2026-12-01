@@ -1270,17 +1270,39 @@ class OrderViewModelTest {
     }
 
     @Test
-    fun tick_warnsOnce_twoMinutesBeforeAutoCancel() = runTest {
+    fun tick_warnsOnceAtTwoMinutes_andAgainAtOneMinute() = runTest {
         val vm = viewModel(order("A"))
         val events = collectEvents(vm)
+        val warning = OrderEvent.AutoCancelSoon(PICKUP_NO)
 
-        now = START + AUTO_CANCEL_MILLIS - OrderViewModel.AUTO_CANCEL_WARNING_MILLIS - 1
+        now = START + AUTO_CANCEL_MILLIS - 2 * 60_000L - 1
         vm.onTick()
         assertEquals(emptyList<OrderEvent>(), events)
 
         now += 1
         vm.onTick()
         vm.onTick()
+        assertEquals(listOf<OrderEvent>(warning), events)
+
+        now = START + AUTO_CANCEL_MILLIS - 60_000L - 1
+        vm.onTick()
+        assertEquals(listOf<OrderEvent>(warning), events)
+
+        now += 1
+        vm.onTick()
+        vm.onTick()
+        assertEquals(listOf<OrderEvent>(warning, warning), events)
+    }
+
+    @Test
+    fun tick_warnsOnlyOnce_whenBothTimesAlreadyPassed() = runTest {
+        val vm = viewModel(order("A"))
+        val events = collectEvents(vm)
+
+        now = START + AUTO_CANCEL_MILLIS - 30_000L
+        vm.onTick()
+        vm.onTick()
+
         assertEquals(listOf<OrderEvent>(OrderEvent.AutoCancelSoon(PICKUP_NO)), events)
     }
 

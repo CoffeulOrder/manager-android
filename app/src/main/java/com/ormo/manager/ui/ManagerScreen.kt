@@ -2,6 +2,7 @@ package com.ormo.manager.ui
 
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.res.Resources
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -511,6 +512,7 @@ fun ManagerScreen(
                                     onSaveMenu = viewModel::onSaveMenu,
                                     onDeleteMenu = viewModel::onDeleteMenu,
                                     onAddOptionGroup = viewModel::onAddOptionGroup,
+                                    onNotice = { showSnack(menuNoticeMessage(resources, it)) },
                                     onUploadPhoto = photoStore::upload,
                                     onNoCamera = { showSnack(noCameraMessage, critical = true) },
                                     onEditorOpenChange = { menuEditing = it },
@@ -815,4 +817,15 @@ private fun rememberClock(): State<Long> = produceState(System.currentTimeMillis
         delay(1_000L)
         value = System.currentTimeMillis()
     }
+}
+
+private fun menuNoticeMessage(resources: Resources, notice: MenuNotice): String = when (notice) {
+    is MenuNotice.Saved -> resources.getString(R.string.snackbar_menu_saved, notice.name)
+    is MenuNotice.Added -> resources.getString(R.string.snackbar_menu_added, notice.name)
+    is MenuNotice.Linked -> if (notice.count == 0) {
+        resources.getString(R.string.snackbar_menu_unlinked, notice.menuName)
+    } else {
+        resources.getString(R.string.snackbar_menu_linked, notice.menuName, notice.count)
+    }
+    is MenuNotice.OptionAdded -> resources.getString(R.string.snackbar_option_added, notice.name)
 }
