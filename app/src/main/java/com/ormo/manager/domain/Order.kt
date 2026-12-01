@@ -68,4 +68,15 @@ data class Order(
     val refundPending: Boolean = false,
     /** 거절하며 "오늘만 품절로 바꾸기"를 한 메뉴 이름 */
     val soldOutMenus: List<String> = emptyList(),
-)
+    /** 태블릿 시각 접수 기한. 3분 기본값은 데모 주문에만 사용한다. */
+    val requestDeadlineAt: Long? = createdAt + AUTO_CANCEL_MILLIS,
+    /** 서버가 조리 완료 시점에 계산한 정리 가능 시각을 태블릿 시각으로 환산한 값. */
+    val cleanupAvailableAt: Long? = null,
+    /** 서버가 보낸 기한 원본. 다음 조회에서 기한이 누락돼도 서버 시차를 다시 적용할 수 있다. */
+    val serverRequestDeadlineAt: Long? = null,
+    /** 보드의 시계 보정값과 별개로 서버가 이 기한이 지났다고 응답했다. */
+    val requestExpiredByServer: Boolean = false,
+) {
+    fun requestRemainingMillis(now: Long): Long? =
+        if (requestExpiredByServer) 0L else requestDeadlineAt?.let { (it - now).coerceAtLeast(0L) }
+}

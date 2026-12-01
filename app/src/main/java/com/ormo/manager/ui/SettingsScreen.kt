@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -47,6 +48,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.ormo.manager.R
+import com.ormo.manager.data.PickupHoldDay
+import com.ormo.manager.data.PickupHoldSettings
 import com.ormo.manager.domain.BusinessHours
 import com.ormo.manager.domain.DayHours
 import com.ormo.manager.domain.HoursDay
@@ -58,7 +61,7 @@ import com.ormo.manager.domain.summary
 import com.ormo.manager.ui.theme.OrmoColors
 import com.ormo.manager.ui.theme.OrmoType
 
-private enum class SettingsDialog { HOURS, LOGOUT_BLOCKED, LOGOUT_CONFIRM }
+private enum class SettingsDialog { HOURS, PICKUP_HOLD, LOGOUT_BLOCKED, LOGOUT_CONFIRM }
 
 /** 설정(Figma 4.1.1) */
 @Composable
@@ -71,6 +74,9 @@ fun SettingsScreen(
     onChangePin: () -> Unit,
     onLogout: () -> Unit,
     modifier: Modifier = Modifier,
+    pickupHold: PickupHoldState? = null,
+    onRetryPickupHold: () -> Unit = {},
+    onSavePickupHold: (Int, List<PickupHoldDay>, () -> Unit) -> Unit = { _, _, _ -> },
 ) {
     var dialog by rememberSaveable { mutableStateOf<SettingsDialog?>(null) }
 
@@ -88,11 +94,30 @@ fun SettingsScreen(
                 title = stringResource(R.string.settings_alert_sound),
                 value = stringResource(R.string.settings_alert_default),
             )
-            SettingRow(
-                title = stringResource(R.string.settings_hours),
-                value = hoursSummaryText(businessHours),
-                onClick = { dialog = SettingsDialog.HOURS },
-            )
+            if (pickupHold == null) {
+                SettingRow(
+                    title = stringResource(R.string.settings_hours),
+                    value = hoursSummaryText(businessHours),
+                    onClick = { dialog = SettingsDialog.HOURS },
+                )
+            } else {
+                val hold = pickupHold.settings
+                val value = when {
+                    hold != null -> stringResource(R.string.settings_hold_minutes, hold.holdMinutes)
+                    pickupHold.loading -> stringResource(R.string.settings_hold_loading)
+                    else -> stringResource(R.string.settings_hold_retry)
+                }
+                SettingRow(
+                    title = stringResource(R.string.settings_pickup_hold),
+                    value = value,
+                    chevron = !pickupHold.loading,
+                    onClick = when {
+                        hold != null -> { { dialog = SettingsDialog.PICKUP_HOLD } }
+                        pickupHold.loading -> null
+                        else -> onRetryPickupHold
+                    },
+                )
+            }
         }
         Section(stringResource(R.string.settings_section_account)) {
             SettingRow(stringResource(R.string.settings_password), chevron = true, onClick = onChangePassword)
@@ -122,6 +147,14 @@ fun SettingsScreen(
             },
             onDismiss = dismiss,
         )
+        SettingsDialog.PICKUP_HOLD -> pickupHold?.settings?.let { settings ->
+            PickupHoldDialog(
+                initial = settings,
+                state = pickupHold,
+                onSave = { minutes, days -> onSavePickupHold(minutes, days, dismiss) },
+                onDismiss = dismiss,
+            )
+        }
         SettingsDialog.LOGOUT_BLOCKED -> LogoutDialog(
             title = stringResource(R.string.logout_blocked_title),
             body = stringResource(R.string.logout_blocked_body),
@@ -143,6 +176,130 @@ fun SettingsScreen(
             onDismiss = dismiss,
         )
         null -> Unit
+    }
+}
+
+private data class PickupHoldDayDraft(
+    val open: String,
+    val close: String,
+    val lastOrder: String,
+    val closed: Boolean,
+) {
+    fun toDay(weekday: Int): PickupHoldDay? {
+        if (closed) return PickupHoldDay(weekday, null, null, null, true)
+        val openMinute = parseTime(open) ?: return null
+        val closeMinute = parseTime(close) ?: return null
+        val lastOrderMinute = parseTime(lastOrder) ?: return null
+        if (lastOrderMinute < openMinute || lastOrderMinute >= closeMinute) return null
+        return PickupHoldDay(weekday, open, close, lastOrder, false)
+    }
+}
+
+@Composable
+private fun PickupHoldDialog(
+    initial: PickupHoldSettings,
+    state: PickupHoldState,
+    onSave: (Int, List<PickupHoldDay>) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var minutesText by remember(initial) { mutableStateOf(initial.holdMinutes.toString()) }
+    var drafts by remember(initial) {
+        val byDay = initial.days.associateBy { it.dayOfWeek }
+        mutableStateOf((1..7).associateWith { weekday ->
+            val row = byDay[weekday]
+            PickupHoldDayDraft(
+                open = row?.openTime?.take(5).orEmpty(),
+                close = row?.closeTime?.take(5).orEmpty(),
+                lastOrder = row?.lastOrderTime?.take(5).orEmpty(),
+                closed = row?.closed ?: true,
+            )
+        })
+    }
+    val days = drafts.mapNotNull { (weekday, row) -> row.toDay(weekday) }
+    val maximum = days.filterNot { it.closed }.minOfOrNull { row ->
+        checkNotNull(row.closeTime?.let(::parseTime)) - checkNotNull(row.lastOrderTime?.let(::parseTime))
+    }
+    val minutes = minutesText.toIntOrNull()
+    val valid = days.size == 7 && maximum != null &&
+        minutes != null && minutes in initial.minHoldMinutes..maximum
+
+    FormDialog(
+        title = stringResource(R.string.settings_pickup_hold),
+        description = stringResource(R.string.settings_hold_description),
+        confirmText = stringResource(if (state.saving) R.string.settings_hold_saving else R.string.hours_save),
+        confirmEnabled = valid && !state.saving && !state.ownerOnly,
+        confirmTone = ButtonTone.BRAND,
+        onConfirm = { if (valid) onSave(minutes, days) },
+        onDismiss = { if (!state.saving) onDismiss() },
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(stringResource(R.string.settings_hold_minutes_label), style = OrmoType.BodyMdMedium)
+                BasicTextField(
+                    value = minutesText,
+                    onValueChange = { minutesText = it.filter { char -> char in '0'..'9' }.take(4) },
+                    enabled = !state.saving && !state.ownerOnly,
+                    singleLine = true,
+                    textStyle = OrmoType.BodyMdRegular.copy(color = OrmoColors.TextPrimary),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier
+                        .width(64.dp)
+                        .background(OrmoColors.FillNeutralWeak, RoundedCornerShape(8.dp))
+                        .padding(8.dp),
+                )
+            }
+            val range = if (maximum != null && maximum >= initial.minHoldMinutes && days.size == 7) {
+                stringResource(R.string.settings_hold_range, initial.minHoldMinutes, maximum)
+            } else {
+                stringResource(R.string.settings_hold_schedule_required, initial.minHoldMinutes)
+            }
+            Text(range, style = OrmoType.BodySmRegular, color = OrmoColors.TextSecondary)
+            if (state.failed) {
+                val error = state.serverMessage ?: stringResource(
+                    if (state.ownerOnly) R.string.settings_hold_owner_only else R.string.settings_hold_save_failed,
+                )
+                Text(error, style = OrmoType.BodySmRegular, color = OrmoColors.TextDanger)
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth().padding(end = 48.dp),
+            ) {
+                Box(Modifier.weight(1f))
+                listOf(R.string.settings_hold_open, R.string.settings_hold_last_order, R.string.settings_hold_close).forEach {
+                    Text(stringResource(it), style = OrmoType.BodySmMedium, modifier = Modifier.width(96.dp))
+                }
+            }
+            drafts.forEach { (weekday, draft) ->
+                val label = dayName(HoursDay.entries[weekday - 1])
+                val editable = !state.saving && !state.ownerOnly
+                val invalid = draft.toDay(weekday) == null
+                fun update(new: PickupHoldDayDraft) {
+                    drafts = drafts + (weekday to new)
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(label, style = OrmoType.BodyMdMedium, modifier = Modifier.weight(1f))
+                    TimeField(draft.open, stringResource(R.string.hours_open_label, label), editable && !draft.closed, invalid) {
+                        update(draft.copy(open = it))
+                    }
+                    TimeField(draft.lastOrder, stringResource(R.string.settings_hold_last_order_label, label), editable && !draft.closed, invalid) {
+                        update(draft.copy(lastOrder = it))
+                    }
+                    TimeField(draft.close, stringResource(R.string.hours_close_label, label), editable && !draft.closed, invalid) {
+                        update(draft.copy(close = it))
+                    }
+                    SaleSwitch(checked = !draft.closed, onCheckedChange = {
+                        if (editable) update(draft.copy(closed = !it))
+                    })
+                }
+            }
+        }
     }
 }
 

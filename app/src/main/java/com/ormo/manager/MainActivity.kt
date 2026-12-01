@@ -76,7 +76,7 @@ class MainActivity : ComponentActivity() {
                     // 주문 데이터는 로그인한 뒤에 만든다(자동 취소 시간이 로그인 화면에서 흐르지 않게).
                     val viewModel: OrderViewModel = viewModel(factory = OrderViewModel.Factory)
                     val pinViewModel: PinViewModel = viewModel { PinViewModel() }
-                    val settingsViewModel: SettingsViewModel = viewModel { SettingsViewModel() }
+                    val settingsViewModel: SettingsViewModel = viewModel { SettingsViewModel(app.pickupHoldGateway) }
                     val serviceViewModel: ServiceViewModel = viewModel { ServiceViewModel(app.serviceStatus) }
                     // 매출 API가 생기면(B24) 서버 구현으로 바꾼다.
                     val salesViewModel: SalesViewModel = viewModel {
@@ -98,7 +98,10 @@ class MainActivity : ComponentActivity() {
                         loginViewModel = loginViewModel,
                         storeName = auth.storeName,
                         businessInfo = ORMO_BUSINESS_INFO,
-                        onLogout = loginViewModel::logout,
+                        onLogout = {
+                            settingsViewModel.resetPickupHold()
+                            loginViewModel.logout()
+                        },
                     )
                 }
             }

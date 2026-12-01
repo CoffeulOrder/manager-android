@@ -17,6 +17,9 @@ const val AUTO_CANCEL_MILLIS = 3 * 60_000L
 /** 픽업 대기로 이 시간이 지나면 [정리하기]가 나타난다. */
 const val NO_SHOW_MILLIS = 20 * 60_000L
 
+fun Order.isPickupOverdue(now: Long): Boolean =
+    (cleanupAvailableAt ?: readyAt?.plus(NO_SHOW_MILLIS))?.let { now >= it } == true
+
 /**
  * 상태 전이 표. 허용되는 전이는 여기 한 곳에서만 정의한다.
  *
