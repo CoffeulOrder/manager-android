@@ -57,6 +57,8 @@ private data class HistoryItem(
     val readyAt: OffsetDateTime?,
     val processedAt: OffsetDateTime?,
     val refundedAt: OffsetDateTime?,
+    val partiallyRefundedAt: OffsetDateTime?,
+    val unclaimedAt: OffsetDateTime?,
     val rejectReason: String?,
 )
 
@@ -126,8 +128,6 @@ private fun endedStatus(status: String?): OrderStatus? = when (status) {
     "AUTO_CANCELED" -> OrderStatus.AUTO_CANCELED
     "UNCLAIMED" -> OrderStatus.NO_SHOW
     "REFUNDED" -> OrderStatus.REFUNDED
-    // 앱에는 부분 환불이 없다(관리자 웹에서만). 픽업까지 끝난 주문으로 보여준다.
-    "PARTIALLY_REFUNDED" -> OrderStatus.COMPLETED
     else -> null
 }
 
@@ -329,7 +329,13 @@ class ServerOrderRepository(
 
     /** 끝난 주문. [known]은 앱이 알고 있던 모습이며 서버가 주지 않는 값을 여기서 채운다. */
     private fun HistoryItem.toEnded(orderNo: String, known: Order?, offset: Long = this@ServerOrderRepository.offset): Order? {
-        val end = endedStatus(status) ?: return null
+        val partiallyRefunded = status == "PARTIALLY_REFUNDED"
+        val originalEnd = when {
+            completedAt != null -> OrderStatus.COMPLETED
+            unclaimedAt != null -> OrderStatus.NO_SHOW
+            else -> known?.closedAs?.takeIf { it == OrderStatus.COMPLETED || it == OrderStatus.NO_SHOW }
+        }
+        val end = if (partiallyRefunded) originalEnd ?: OrderStatus.REFUNDED else endedStatus(status) ?: return null
         // 환불을 요청해 둔 주문은 서버에서 끝나기 전까지 원래 상태로 온다.
         if (known?.status == OrderStatus.REFUNDED && known.refundPending &&
             (end == OrderStatus.COMPLETED || end == OrderStatus.NO_SHOW)
@@ -337,7 +343,10 @@ class ServerOrderRepository(
             return known
         }
         val same = known?.takeIf { it.status == end }
-        val closedAt = (processedAt ?: completedAt)?.local(offset) ?: known?.closedAt ?: clock()
+        val originalClosedAt = (completedAt ?: unclaimedAt)?.local(offset) ?: known?.closedAt
+        val closedAt = if (partiallyRefunded) originalClosedAt else {
+            (processedAt ?: completedAt)?.local(offset) ?: known?.closedAt ?: clock()
+        }
         return Order(
             orderNo = orderNo,
             pickupNo = pickupNo ?: known?.pickupNo ?: 0,
@@ -359,12 +368,14 @@ class ServerOrderRepository(
             acceptedAt = known?.acceptedAt ?: acceptedAt?.local(offset),
             readyAt = known?.readyAt ?: readyAt?.local(offset),
             closedAt = closedAt,
-            closedAs = if (end == OrderStatus.REFUNDED) {
+            closedAs = if (partiallyRefunded) originalEnd else if (end == OrderStatus.REFUNDED) {
                 known?.closedAs ?: if (completedAt != null) OrderStatus.COMPLETED else OrderStatus.NO_SHOW
             } else {
                 end
             },
-            refundedAt = known?.refundedAt ?: refundedAt?.local(offset),
+            refundedAt = (if (partiallyRefunded) partiallyRefundedAt else refundedAt)?.local(offset)
+                ?: known?.takeIf { it.isPartiallyRefunded == partiallyRefunded }?.refundedAt,
+            isPartiallyRefunded = partiallyRefunded,
             // 목록과 내역에는 환불 상태가 없다. 확인하기 전에는 끝났다고 말하지 않는다.
             refundPending = end in REFUNDING_STATUSES && (same?.refundPending ?: true),
             requestDeadlineAt = known?.requestDeadlineAt,
@@ -468,7 +479,9 @@ class ServerOrderRepository(
     }
 
     private fun applyRefund(orderNo: String, pending: Boolean) = change(orderNo) {
-        it.copy(status = OrderStatus.REFUNDED, refundPending = pending, refundedAt = it.refundedAt ?: clock())
+        it.copy(status = OrderStatus.REFUNDED, refundPending = pending,
+            refundedAt = if (it.isPartiallyRefunded && !pending) clock() else it.refundedAt ?: clock(),
+            isPartiallyRefunded = pending && it.isPartiallyRefunded)
     }
 
     // ---- 처리 ----------------------------------------------------------------------------
