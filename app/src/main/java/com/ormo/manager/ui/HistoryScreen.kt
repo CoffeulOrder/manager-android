@@ -302,7 +302,7 @@ private fun HistoryTable(orders: List<Order>, selected: Order?, onSelect: (Strin
                             .width(statusWidth)
                             .padding(horizontal = 20.dp),
                     ) {
-                        HistoryBadge(order.status)
+                        HistoryBadge(order)
                     }
                     if (!compact) TextCell(processedText(order), ProcessedColumnWidth)
                 }
@@ -351,6 +351,10 @@ fun menuSummary(order: Order): String {
 /** 표의 "처리" 칸 */
 @Composable
 private fun processedText(order: Order): String {
+    if (order.isPartiallyRefunded) {
+        return order.refundedAt?.let { stringResource(R.string.processed_partially_refunded, formatClock(it)) }
+            ?: stringResource(R.string.status_partially_refunded)
+    }
     val time = formatClock(order.closedAt ?: order.updatedAt)
     return when (order.status) {
         OrderStatus.COMPLETED -> stringResource(R.string.processed_picked_up, time)
@@ -375,8 +379,10 @@ private enum class BadgeTone(val background: Color, val content: Color) {
 }
 
 @Composable
-private fun HistoryBadge(status: OrderStatus) {
-    val (label, tone) = when (status) {
+private fun HistoryBadge(order: Order) {
+    val (label, tone) = if (order.isPartiallyRefunded) {
+        R.string.status_partially_refunded to BadgeTone.NEUTRAL
+    } else when (order.status) {
         OrderStatus.COMPLETED -> R.string.status_completed to BadgeTone.NEUTRAL
         OrderStatus.NO_SHOW -> R.string.status_no_show to BadgeTone.WARNING
         OrderStatus.REJECTED -> R.string.status_rejected to BadgeTone.DANGER
@@ -455,6 +461,11 @@ private fun OrderDetail(order: Order, onClose: () -> Unit, onRefund: (String) ->
 
 @Composable
 private fun StatusCallout(order: Order) {
+    if (order.isPartiallyRefunded) {
+        Callout(stringResource(R.string.status_partially_refunded),
+            stringResource(R.string.callout_partially_refunded), BadgeTone.NEUTRAL)
+        return
+    }
     val time = formatClock(order.closedAt ?: order.updatedAt)
     when (order.status) {
         OrderStatus.REJECTED -> {
@@ -556,7 +567,14 @@ private fun ProcessLog(order: Order) {
             }
             LogRow(label, closedAt, problem)
         }
-        order.refundedAt?.let { LogRow(if (order.refundPending) R.string.log_refund_requested else R.string.log_refunded, it) }
+        order.refundedAt?.let {
+            val label = when {
+                order.isPartiallyRefunded -> R.string.status_partially_refunded
+                order.refundPending -> R.string.log_refund_requested
+                else -> R.string.log_refunded
+            }
+            LogRow(label, it)
+        }
     }
 }
 

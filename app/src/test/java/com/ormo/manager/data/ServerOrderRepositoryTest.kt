@@ -516,9 +516,11 @@ class ServerOrderRepositoryTest {
             ended(4, "AUTO_CANCELED"),
             ended(5, "UNCLAIMED"),
             ended(6, "REFUNDED", ""","refundedAt":"2026-11-29T11:40:00+09:00""""),
-            ended(7, "PARTIALLY_REFUNDED"),
+            ended(7, "PARTIALLY_REFUNDED", ""","unclaimedAt":"2026-11-29T11:15:00+09:00","partiallyRefundedAt":"2026-11-29T11:30:00+09:00""""),
             ended(8, "MAKING"),
             ended(9, "EXPIRED"),
+            ended(10, "PARTIALLY_REFUNDED", ""","completedAt":"2026-11-29T11:20:00+09:00""""),
+            ended(11, "PARTIALLY_REFUNDED"),
         )
 
         assertTrue(refreshHistory())
@@ -532,12 +534,21 @@ class ServerOrderRepositoryTest {
                 OrderStatus.AUTO_CANCELED,
                 OrderStatus.NO_SHOW,
                 OrderStatus.REFUNDED,
-                OrderStatus.COMPLETED,
+                OrderStatus.NO_SHOW,
             ),
             (1..7).map { statusOf("$it") },
         )
         assertNull(repository.get("8"))
         assertNull(repository.get("9"))
+        val partiallyRefunded = repository.get("7")!!
+        assertTrue(partiallyRefunded.isPartiallyRefunded)
+        assertEquals(OrderStatus.NO_SHOW, partiallyRefunded.closedAs)
+        assertEquals(millis("2026-11-29T11:17:00+09:00"), partiallyRefunded.closedAt)
+        assertEquals(millis("2026-11-29T11:32:00+09:00"), partiallyRefunded.refundedAt)
+        assertEquals(OrderStatus.COMPLETED, repository.get("10")!!.closedAs)
+        assertTrue(repository.get("10")!!.isPartiallyRefunded)
+        assertNull(repository.get("11")!!.closedAs)
+        assertTrue(repository.get("11")!!.isPartiallyRefunded)
         val rejected = repository.get("3")!!
         assertEquals(RejectReason.OUT_OF_STOCK, rejected.rejectReason)
         assertEquals("하린", rejected.customerNickname)

@@ -64,6 +64,7 @@ data class Order(
     /** 보드에서 빠질 때의 상태. 환불해도 유지해서 처리 기록에 쓴다. */
     val closedAs: OrderStatus? = null,
     val refundedAt: Long? = null,
+    val isPartiallyRefunded: Boolean = false,
     /** 환불이 끝난 것을 확인하지 못했다. "환불됐어요"라고 말하지 않는다(F13). */
     val refundPending: Boolean = false,
     /** 거절하며 "오늘만 품절로 바꾸기"를 한 메뉴 이름 */

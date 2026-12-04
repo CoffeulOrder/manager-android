@@ -91,10 +91,12 @@
     <string name="status_customer_canceled">고객 취소</string>
     <string name="status_store_canceled">매장 취소</string>
     <string name="status_refunded">환불</string>
+    <string name="status_partially_refunded">부분 환불</string>
     <string name="processed_picked_up">%1$s 픽업</string>
     <string name="processed_with_reason">%1$s · %2$s</string>
     <string name="processed_cleaned">%1$s 정리</string>
     <string name="processed_refunded">%1$s 환불</string>
+    <string name="processed_partially_refunded">%1$s 부분 환불</string>
     <string name="reason_timeout">시간 초과</string>
     <string name="reason_other">기타</string>
     <string name="empty_history_title">오늘 주문이 아직 없어요</string>
@@ -117,6 +119,7 @@
     <string name="callout_refund_processing">%1$s에 %2$s 환불을 요청했어요\n환불을 처리하고 있어요</string>
     <string name="log_refund_requested">환불 요청</string>
     <string name="callout_refunded">%1$s에 %2$s을 환불했어요</string>
+    <string name="callout_partially_refunded">결제 금액의 일부를 환불했어요</string>
     <string name="menu_sold_out">품절</string>
     <string name="log_ordered">주문</string>
     <string name="log_accepted">수락</string>
