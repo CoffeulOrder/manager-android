@@ -6,7 +6,7 @@ sealed interface StoreStatus {
 
     /**
      * @param until 다시 받는 시각. null이면 직접 다시 열 때까지
-     * @param reason null이면 서버에서 중지 중인 것만 알 때(B14)
+     * @param reason null이면 서버가 사유 없이 중지 중이라고만 알 때
      */
     data class Paused(val until: Long?, val reason: PauseReason?) : StoreStatus
 

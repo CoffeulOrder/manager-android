@@ -48,6 +48,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.ormo.manager.R
+import com.ormo.manager.data.HOLIDAY_DAY_OF_WEEK
 import com.ormo.manager.data.PickupHoldDay
 import com.ormo.manager.data.PickupHoldSettings
 import com.ormo.manager.domain.BusinessHours
@@ -76,7 +77,7 @@ fun SettingsScreen(
     modifier: Modifier = Modifier,
     pickupHold: PickupHoldState? = null,
     onRetryPickupHold: () -> Unit = {},
-    onSavePickupHold: (Int, List<PickupHoldDay>, () -> Unit) -> Unit = { _, _, _ -> },
+    onSavePickupHold: (Int, List<PickupHoldDay>, PickupHoldDay?, () -> Unit) -> Unit = { _, _, _, _ -> },
 ) {
     var dialog by rememberSaveable { mutableStateOf<SettingsDialog?>(null) }
 
@@ -151,7 +152,7 @@ fun SettingsScreen(
             PickupHoldDialog(
                 initial = settings,
                 state = pickupHold,
-                onSave = { minutes, days -> onSavePickupHold(minutes, days, dismiss) },
+                onSave = { minutes, days, holiday -> onSavePickupHold(minutes, days, holiday, dismiss) },
                 onDismiss = dismiss,
             )
         }
@@ -199,13 +200,14 @@ private data class PickupHoldDayDraft(
 private fun PickupHoldDialog(
     initial: PickupHoldSettings,
     state: PickupHoldState,
-    onSave: (Int, List<PickupHoldDay>) -> Unit,
+    onSave: (Int, List<PickupHoldDay>, PickupHoldDay?) -> Unit,
     onDismiss: () -> Unit,
 ) {
     var minutesText by remember(initial) { mutableStateOf(initial.holdMinutes.toString()) }
     var drafts by remember(initial) {
-        val byDay = initial.days.associateBy { it.dayOfWeek }
-        mutableStateOf((1..7).associateWith { weekday ->
+        val byDay = (initial.days + listOfNotNull(initial.holiday)).associateBy { it.dayOfWeek }
+        val rows = (1..7).toList() + listOfNotNull(HOLIDAY_DAY_OF_WEEK.takeIf { initial.holidaySupported })
+        mutableStateOf(rows.associateWith { weekday ->
             val row = byDay[weekday]
             PickupHoldDayDraft(
                 open = row?.openTime?.take(5).orEmpty(),
@@ -215,12 +217,16 @@ private fun PickupHoldDialog(
             )
         })
     }
-    val days = drafts.mapNotNull { (weekday, row) -> row.toDay(weekday) }
+    // 저장한 적 없는 공휴일은 손대기 전에는 보내지 않는다. 휴무로 정해 버리지 않기 위해서다.
+    var holidayTouched by remember(initial) { mutableStateOf(initial.holiday != null) }
+    val days = drafts.filterKeys { it != HOLIDAY_DAY_OF_WEEK }.mapNotNull { (weekday, row) -> row.toDay(weekday) }
+    val holiday = drafts[HOLIDAY_DAY_OF_WEEK]?.takeIf { holidayTouched }?.toDay(HOLIDAY_DAY_OF_WEEK)
+    val holidayValid = !holidayTouched || holiday != null
     val maximum = days.filterNot { it.closed }.minOfOrNull { row ->
         checkNotNull(row.closeTime?.let(::parseTime)) - checkNotNull(row.lastOrderTime?.let(::parseTime))
     }
     val minutes = minutesText.toIntOrNull()
-    val valid = days.size == 7 && maximum != null &&
+    val valid = days.size == 7 && holidayValid && maximum != null &&
         minutes != null && minutes in initial.minHoldMinutes..maximum
 
     FormDialog(
@@ -229,7 +235,7 @@ private fun PickupHoldDialog(
         confirmText = stringResource(if (state.saving) R.string.settings_hold_saving else R.string.hours_save),
         confirmEnabled = valid && !state.saving && !state.ownerOnly,
         confirmTone = ButtonTone.BRAND,
-        onConfirm = { if (valid) onSave(minutes, days) },
+        onConfirm = { if (valid) onSave(minutes, days, holiday) },
         onDismiss = { if (!state.saving) onDismiss() },
     ) {
         Column(
@@ -273,10 +279,12 @@ private fun PickupHoldDialog(
                 }
             }
             drafts.forEach { (weekday, draft) ->
-                val label = dayName(HoursDay.entries[weekday - 1])
+                val isHoliday = weekday == HOLIDAY_DAY_OF_WEEK
+                val label = dayName(if (isHoliday) HoursDay.HOLIDAY else HoursDay.entries[weekday - 1])
                 val editable = !state.saving && !state.ownerOnly
-                val invalid = draft.toDay(weekday) == null
+                val invalid = (!isHoliday || holidayTouched) && draft.toDay(weekday) == null
                 fun update(new: PickupHoldDayDraft) {
+                    if (isHoliday) holidayTouched = true
                     drafts = drafts + (weekday to new)
                 }
                 Row(
@@ -298,6 +306,13 @@ private fun PickupHoldDialog(
                         if (editable) update(draft.copy(closed = !it))
                     })
                 }
+            }
+            if (initial.holidaySupported) {
+                Text(
+                    stringResource(R.string.settings_hold_holiday_note),
+                    style = OrmoType.BodySmRegular,
+                    color = OrmoColors.TextSecondary,
+                )
             }
         }
     }

@@ -85,6 +85,8 @@ fun SalesScreen(
     onLoad: (List<LocalDate>, LocalDate) -> Unit,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 오늘은 앱 안의 주문으로 계산한다. 서버가 매출을 주면 서버 값을 그대로 쓴다. */
+    liveToday: Boolean = true,
     /** 왼쪽 아래에 계속 떠 있는 알림의 높이. 그래프·달력 카드가 그 위에서 끝난다. */
     bottomInset: Dp = 0.dp,
 ) {
@@ -119,7 +121,7 @@ fun SalesScreen(
     val days = (load as? SalesLoad.Loaded)
         ?.takeIf { it.dates == dates }
         ?.days
-        ?.map { if (it.date == today) live else it }
+        ?.map { if (liveToday && it.date == today) live else it }
 
     fun move(step: Long) {
         val moved = when (period) {
@@ -172,7 +174,7 @@ fun SalesScreen(
             ) { move(1) }
         }
 
-        if (load == SalesLoad.Failed) {
+        if (load == SalesLoad.Failed || load == SalesLoad.PinRequired) {
             // 잘못된 0원 대신 실패를 알린다.
             LoadFailed(onRetry, Modifier.fillMaxSize())
             return@Column

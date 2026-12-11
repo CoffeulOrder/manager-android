@@ -28,11 +28,17 @@ class SessionManager(
     var session: StaffSession? = store.load()
         private set
 
+    /** false면 이 로그인은 메모리에만 있다(앱을 끄면 사라진다). */
+    @Volatile
+    private var persisted = true
+
     fun accessToken(): String? = session?.accessToken
 
+    /** @param persist false면 저장하지 않는다(임시 비밀번호로 들어와 아직 비밀번호를 바꾸지 않은 로그인). */
     @Synchronized
-    fun start(new: StaffSession) {
-        store.save(new)
+    fun start(new: StaffSession, persist: Boolean = true) {
+        if (persist) store.save(new) else store.clear()
+        persisted = persist
         session = new
     }
 
@@ -43,6 +49,7 @@ class SessionManager(
     fun end() {
         store.clear()
         session = null
+        persisted = true
     }
 
     /**
@@ -67,7 +74,7 @@ class SessionManager(
         val access = tokens?.accessToken
         val refresh = tokens?.refreshToken
         if (access != null && refresh != null) {
-            start(current.copy(accessToken = access, refreshToken = refresh))
+            start(current.copy(accessToken = access, refreshToken = refresh), persisted)
             return true
         }
         // 통신이 안 된 것은 만료가 아니다. 서버가 못 쓴다고 답했을 때만 로그인을 지운다.

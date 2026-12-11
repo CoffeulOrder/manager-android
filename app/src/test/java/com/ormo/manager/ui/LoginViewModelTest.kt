@@ -3,6 +3,7 @@ package com.ormo.manager.ui
 import com.ormo.manager.auth.AuthGateway
 import com.ormo.manager.auth.FAKE_FAILING_ID
 import com.ormo.manager.auth.FakeAuthGateway
+import com.ormo.manager.domain.MemoryAttemptStore
 import com.ormo.manager.auth.LoginResult
 import com.ormo.manager.auth.PasswordChangeResult
 import com.ormo.manager.domain.isValidPassword
@@ -46,6 +47,10 @@ class LoginViewModelTest {
         assertFalse(isValidPassword("abc123"))
         assertFalse(isValidPassword("abcdefgh"))
         assertFalse(isValidPassword("12345678"))
+        // 서버는 72바이트까지만 받는다. 영문 72자는 되고, 한글은 글자당 3바이트다.
+        assertTrue(isValidPassword("a1" + "b".repeat(70)))
+        assertFalse(isValidPassword("a1" + "b".repeat(71)))
+        assertFalse(isValidPassword("a1" + "가".repeat(24)))
     }
 
     @Test
@@ -125,7 +130,10 @@ class LoginViewModelTest {
             return gate.await()
         }
 
-        override suspend fun changePassword(newPassword: String) = Result.success(Unit)
+        /** 첫 로그인의 비밀번호 바꾸기 답 */
+        var firstChange: Result<PasswordChangeResult> = Result.success(PasswordChangeResult.Changed)
+
+        override suspend fun changePassword(newPassword: String) = firstChange
 
         /** 설정의 비밀번호 바꾸기 답. 시험에서 채우기 전에는 기다린다. */
         var changeGate = CompletableDeferred<Result<PasswordChangeResult>>()
@@ -144,6 +152,57 @@ class LoginViewModelTest {
 
     private val newPassword = "wxyz" + "5678"
 
+    @Test
+    fun fiveRejections_lockForThirtySeconds_evenIfTheServerDoesNotCount() {
+        var accept = false
+        var requests = 0
+        val gateway = object : AuthGateway by FakeAuthGateway() {
+            override suspend fun login(id: String, password: String): Result<LoginResult> {
+                requests += 1
+                return Result.success(if (accept) LoginResult.Success(false) else LoginResult.Rejected)
+            }
+        }
+        val vm = viewModel(gateway)
+
+        repeat(4) { vm.login("unknown", "wrong") }
+        assertEquals(LoginError.REJECTED, vm.uiState.value.error)
+        vm.login("unknown", "wrong")
+        assertEquals(LoginError.LOCKED, vm.uiState.value.error)
+        assertEquals(now + 30_000L, vm.uiState.value.lockedUntil)
+
+        now += 29_999L
+        vm.login("unknown", "wrong")
+        assertEquals("기다리는 동안은 보내지 않는다", 5, requests)
+
+        now += 1L
+        vm.login("unknown", "wrong")
+        assertEquals(6, requests)
+        assertEquals("풀린 뒤 또 틀리면 다시 기다린다", LoginError.LOCKED, vm.uiState.value.error)
+
+        now += 30_000L
+        accept = true
+        vm.login("owner", "right")
+        vm.logout()
+        accept = false
+        vm.login("owner", "wrong")
+        assertEquals("성공하면 횟수를 다시 센다", LoginError.REJECTED, vm.uiState.value.error)
+    }
+
+    @Test
+    fun loginLock_survivesRestartingTheApp() {
+        val saved = MemoryAttemptStore()
+        val first = LoginViewModel(FakeAuthGateway(), saved) { now }
+        repeat(5) { first.login(FAKE_FAILING_ID, "x") }
+
+        val restarted = LoginViewModel(FakeAuthGateway(), saved) { now }
+
+        assertEquals(LoginError.LOCKED, restarted.uiState.value.error)
+        assertEquals(now + 30_000L, restarted.uiState.value.lockedUntil)
+        now += 30_000L
+        restarted.onTick()
+        assertNull(restarted.uiState.value.error)
+    }
+
     private fun signedIn(gateway: AuthGateway = FakeAuthGateway()): LoginViewModel {
         val vm = viewModel(gateway)
         vm.login("any", "x")
@@ -154,6 +213,83 @@ class LoginViewModelTest {
     private fun signedInStub(): Pair<LoginViewModel, StubGateway> {
         val gateway = StubGateway(CompletableDeferred(Result.success(LoginResult.Success(firstLogin = false))))
         return signedIn(gateway) to gateway
+    }
+
+    private fun firstLoginStub(): Pair<LoginViewModel, StubGateway> {
+        val gateway = StubGateway(CompletableDeferred(Result.success(LoginResult.Success(firstLogin = true))))
+        val vm = viewModel(gateway)
+        vm.login("any", "x")
+        assertEquals(AuthStep.CHANGE_PASSWORD, vm.uiState.value.step)
+        return vm to gateway
+    }
+
+    @Test
+    fun firstLogin_whenServerSignsOut_returnsToLoginWithANotice() {
+        val (vm, gateway) = firstLoginStub()
+        gateway.firstChange = Result.success(PasswordChangeResult.ChangedSignedOut)
+
+        vm.changePassword(password, password)
+
+        assertEquals(LoginUiState(notice = LoginNotice.PASSWORD_CHANGED), vm.uiState.value)
+        // 다시 로그인을 시도하면 알림은 사라진다.
+        vm.login("any", "x")
+        assertNull(vm.uiState.value.notice)
+    }
+
+    @Test
+    fun firstLogin_sameOrFailed_staysOnTheChangeScreen() {
+        val (vm, gateway) = firstLoginStub()
+
+        gateway.firstChange = Result.success(PasswordChangeResult.SameAsCurrent)
+        vm.changePassword(password, password)
+        assertEquals(AuthStep.CHANGE_PASSWORD, vm.uiState.value.step)
+        assertEquals(PasswordChangeError.SAME_AS_CURRENT, vm.uiState.value.passwordChangeError)
+        assertFalse(vm.uiState.value.inProgress)
+
+        gateway.firstChange = Result.failure(RuntimeException("network"))
+        vm.changePassword(password, password)
+        assertEquals(PasswordChangeError.UNAVAILABLE, vm.uiState.value.passwordChangeError)
+    }
+
+    @Test
+    fun passwordChange_whenServerSignsOut_goesToLoginEvenIfClosed() {
+        val (vm, gateway) = signedInStub()
+        vm.openPasswordChange()
+        vm.changeOwnPassword(password, newPassword, newPassword)
+        vm.closePasswordChange()
+
+        gateway.changeGate.complete(Result.success(PasswordChangeResult.ChangedSignedOut))
+
+        assertEquals(LoginUiState(notice = LoginNotice.PASSWORD_CHANGED), vm.uiState.value)
+        assertEquals(PasswordChangeUiState(), vm.passwordChange.value)
+    }
+
+    @Test
+    fun passwordChange_sameAsCurrent_isNotSent_andServerSameIsShown() {
+        val (vm, gateway) = signedInStub()
+        vm.openPasswordChange()
+
+        vm.changeOwnPassword(password, password, password)
+        assertEquals(0, gateway.changes)
+        assertEquals(PasswordChangeError.SAME_AS_CURRENT, vm.passwordChange.value.error)
+
+        vm.onPasswordChangeInput()
+        vm.changeOwnPassword(password, newPassword, newPassword)
+        gateway.changeGate.complete(Result.success(PasswordChangeResult.SameAsCurrent))
+        assertEquals(PasswordChangeError.SAME_AS_CURRENT, vm.passwordChange.value.error)
+    }
+
+    @Test
+    fun passwordChange_locked_showsLockedAndKeepsTheScreen() {
+        val (vm, gateway) = signedInStub()
+        vm.openPasswordChange()
+        vm.changeOwnPassword(password, newPassword, newPassword)
+
+        gateway.changeGate.complete(Result.success(PasswordChangeResult.Locked(30)))
+
+        assertTrue(vm.passwordChange.value.open)
+        assertEquals(PasswordChangeError.LOCKED, vm.passwordChange.value.error)
+        assertFalse(vm.passwordChange.value.inProgress)
     }
 
     @Test

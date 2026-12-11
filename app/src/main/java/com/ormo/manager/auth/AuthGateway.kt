@@ -10,14 +10,27 @@ sealed interface LoginResult {
 
     /** 여러 번 틀려 [retryAfterSeconds]초 뒤에 다시 시도할 수 있다. 횟수와 시간은 서버가 센다. */
     data class Locked(val retryAfterSeconds: Int) : LoginResult
+
+    /** 정지되었거나 쓸 수 없는 계정이다. 다시 시도해도 들어갈 수 없다. */
+    data object Unusable : LoginResult
 }
 
-/** 설정에서 비밀번호를 바꾸는 요청에 대한 서버의 답 */
+/** 비밀번호를 바꾸는 요청에 대한 서버의 답 */
 sealed interface PasswordChangeResult {
+    /** 바뀌었고 이 로그인을 계속 쓴다. */
     data object Changed : PasswordChangeResult
+
+    /** 바뀌었고 서버가 이 로그인을 끊었다. 새 비밀번호로 다시 로그인한다. */
+    data object ChangedSignedOut : PasswordChangeResult
 
     /** 현재 비밀번호가 틀렸다. */
     data object WrongCurrent : PasswordChangeResult
+
+    /** 새 비밀번호가 지금 쓰는 것과 같다. */
+    data object SameAsCurrent : PasswordChangeResult
+
+    /** 현재 비밀번호를 여러 번 틀려 [retryAfterSeconds]초 뒤에 다시 시도할 수 있다. */
+    data class Locked(val retryAfterSeconds: Int) : PasswordChangeResult
 }
 
 /**
@@ -28,8 +41,8 @@ sealed interface PasswordChangeResult {
 interface AuthGateway {
     suspend fun login(id: String, password: String): Result<LoginResult>
 
-    /** 첫 로그인: 방금 로그인했으므로 새 비밀번호만 보낸다. */
-    suspend fun changePassword(newPassword: String): Result<Unit>
+    /** 첫 로그인: 방금 로그인한 비밀번호가 현재 비밀번호이므로 새 비밀번호만 받는다. */
+    suspend fun changePassword(newPassword: String): Result<PasswordChangeResult>
 
     /** 설정에서 바꾸기: 현재 비밀번호를 함께 확인한다. 여러 번 틀릴 때의 제한은 서버가 정한다. */
     suspend fun changePasswordWithCurrent(currentPassword: String, newPassword: String): Result<PasswordChangeResult>

@@ -42,5 +42,12 @@ object ApiCode {
     const val STORE_FORBIDDEN = "AUTH_004"
     const val ACCOUNT_UNUSABLE = "AUTH_005"
     const val ACTIVE_ORDERS_REMAIN = "ST002"
+    const val PIN_PROOF_INVALID = "PIN001"
+    const val PIN_WRONG = "PIN003"
+    const val PIN_NOT_SET = "PIN004"
+    const val PASSWORD_WRONG_CURRENT = "STF001"
+    const val PASSWORD_RULE = "STF002"
+    const val PASSWORD_SAME = "STF003"
+    const val PASSWORD_LOCKED = "STF005"
     const val INVALID_TRANSITION = "OD006"
 }

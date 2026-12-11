@@ -107,6 +107,13 @@ fun OptionDetailPanel(
                 Text(
                     text = if (group.partial) {
                         stringResource(R.string.option_detail_summary_no_price, group.name, linked.size)
+                    } else if (option.priceVaries) {
+                        stringResource(
+                            R.string.option_detail_summary_price_varies,
+                            group.name,
+                            stringResource(if (group.required) R.string.group_required else R.string.group_optional),
+                            linked.size,
+                        )
                     } else {
                         stringResource(
                             R.string.option_detail_summary,

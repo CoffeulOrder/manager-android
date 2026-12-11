@@ -4,15 +4,21 @@ import android.app.Application
 import com.ormo.manager.auth.AuthGateway
 import com.ormo.manager.auth.FakeAuthGateway
 import com.ormo.manager.auth.KeystoreSessionStore
+import com.ormo.manager.auth.LocalPinGateway
+import com.ormo.manager.auth.PinGateway
+import com.ormo.manager.auth.ServerPinGateway
 import com.ormo.manager.auth.ServerAuthGateway
 import com.ormo.manager.auth.SessionManager
 import com.ormo.manager.data.MenuGateway
 import com.ormo.manager.data.OrderRepository
 import com.ormo.manager.data.PickupHoldGateway
+import com.ormo.manager.data.PrefsAttemptStore
 import com.ormo.manager.data.ServerMenuRepository
 import com.ormo.manager.data.ServerOrderRepository
+import com.ormo.manager.data.ServerSalesSource
 import com.ormo.manager.data.ServerStoreGateway
 import com.ormo.manager.data.StoreGateway
+import com.ormo.manager.domain.AttemptStore
 import com.ormo.manager.network.ApiClient
 import com.ormo.manager.network.ServerConfig
 import com.ormo.manager.network.defaultHttpClient
@@ -55,6 +61,19 @@ class OrmoApplication : Application() {
         }
     }
 
+    /** 매장 공용 2차 비밀번호. 서버를 쓰지 않으면 이 앱 안에서만 기억한다. */
+    val loginAttempts: AttemptStore by lazy { PrefsAttemptStore(this, "login") }
+
+    val pinAttempts: AttemptStore by lazy { PrefsAttemptStore(this, "pin") }
+
+    val pinGateway: PinGateway by lazy {
+        if (ServerConfig.USE_SERVER) {
+            ServerPinGateway(signedInApi, storeId = { sessions.session?.storeId }, role = { sessions.session?.role })
+        } else {
+            LocalPinGateway()
+        }
+    }
+
     /** 서버를 쓰지 않으면 null */
     val storeGateway: StoreGateway? by lazy {
         if (ServerConfig.USE_SERVER) {
@@ -75,10 +94,23 @@ class OrmoApplication : Application() {
     /** 서버를 쓰지 않으면 null */
     val menuGateway: MenuGateway? by lazy {
         if (ServerConfig.USE_SERVER) {
-            ServerMenuRepository(signedInApi, storeId = { sessions.session?.storeId })
+            ServerMenuRepository(
+                signedInApi,
+                storeId = { sessions.session?.storeId },
+                proof = pinGateway::menuProof,
+            )
         } else {
             null
         }
+    }
+
+    /** 매출 조회(B24). 2차 비밀번호를 확인해 받은 증명이 있어야 한다. */
+    val salesSource: ServerSalesSource by lazy {
+        ServerSalesSource(
+            signedInApi,
+            storeId = { sessions.session?.storeId },
+            proof = pinGateway::currentProof,
+        )
     }
 
     /** 서버를 쓰지 않으면 null */

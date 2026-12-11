@@ -77,7 +77,7 @@ class ServerAuthTest {
         assertEquals(LoginResult.Success(firstLogin = false), login().getOrThrow())
 
         assertEquals("범석관점", gateway.storeName)
-        assertEquals(StaffSession("access-1", "refresh-1", "직원", 3L, "범석관점"), store.load())
+        assertEquals(StaffSession("access-1", "refresh-1", "직원", 3L, "범석관점", role = "STAFF"), store.load())
         val request = server.takeRequest()
         assertEquals("/api/v1/auth/staff/login", request.path)
         assertEquals("""{"loginId":"store-a","password":"$password"}""", request.body.readUtf8())
@@ -93,18 +93,136 @@ class ServerAuthTest {
         assertEquals(LoginResult.Locked(27), login().getOrThrow())
 
         rejected(403, "AUTH_005")
-        assertTrue(login().isFailure)
+        assertEquals(LoginResult.Unusable, login().getOrThrow())
 
         ok("""{"accessToken":"a","refreshToken":"r","staff":{"name":"직원"},"stores":[]}""")
         assertTrue("볼 수 있는 매장이 없으면 들어가지 않는다", login().isFailure)
         assertNull(store.load())
     }
 
+    private val temporaryLogin = """{"accessToken":"access-1","refreshToken":"refresh-1","expiresIn":3600,
+        "staff":{"staffId":9,"name":"직원","role":"STAFF","temporaryPassword":true},
+        "stores":[{"storeId":3,"name":"범석관점","status":"OPEN"}]}"""
+
+    private val newPassword = "wxyz" + "5678"
+
+    private fun changeOwn(current: String = password, new: String = newPassword) =
+        runBlocking { gateway.changePasswordWithCurrent(current, new) }
+
     @Test
-    fun passwordChange_isNotPretendedToSucceed() = runBlocking {
-        assertTrue(gateway.changePassword(password).isFailure)
-        assertTrue(gateway.changePasswordWithCurrent(password, password + "x").isFailure)
-        assertEquals(0, server.requestCount)
+    fun temporaryPassword_loginIsFirstLogin_andIsNotSavedOrOpenedUntilChanged() {
+        ok(temporaryLogin)
+
+        assertEquals(LoginResult.Success(firstLogin = true), login().getOrThrow())
+
+        assertNull("바꾸기 전에는 저장하지 않는다", store.load())
+        assertNull("바꾸기 전에는 들어간 것으로 보지 않는다", gateway.storeName)
+        assertEquals("access-1", sessions.accessToken())
+    }
+
+    @Test
+    fun temporaryPassword_isChangedWithTheLoginPassword_thenSignedOut() = runBlocking {
+        ok(temporaryLogin)
+        login()
+        server.takeRequest()
+        ok()
+        ok()
+
+        val result = gateway.changePassword(newPassword).getOrThrow()
+
+        assertEquals(PasswordChangeResult.ChangedSignedOut, result)
+        val change = server.takeRequest()
+        assertEquals("/api/v1/staff/me/password", change.path)
+        assertEquals("Bearer access-1", change.getHeader("Authorization"))
+        assertEquals("""{"currentPassword":"$password","newPassword":"$newPassword"}""", change.body.readUtf8())
+        val logout = server.takeRequest()
+        assertEquals("/api/v1/auth/logout", logout.path)
+        assertEquals("""{"refreshToken":"refresh-1"}""", logout.body.readUtf8())
+        assertNull(sessions.session)
+        assertNull(store.load())
+        // 다시 시도해도 임시 비밀번호는 남지 않는다.
+        assertTrue(gateway.changePassword(newPassword).isFailure)
+    }
+
+    @Test
+    fun temporaryPassword_sameAsTheLoginPassword_isAnAnswer_andKeepsTheLogin() = runBlocking {
+        ok(temporaryLogin)
+        login()
+        rejected(400, "STF003")
+
+        assertEquals(PasswordChangeResult.SameAsCurrent, gateway.changePassword(password).getOrThrow())
+
+        assertNull(gateway.storeName)
+        assertEquals("access-1", sessions.accessToken())
+    }
+
+    @Test
+    fun changePassword_withoutATemporaryLogin_failsWithoutAsking() = runBlocking {
+        ok("""{"accessToken":"a","refreshToken":"r","staff":{"name":"직원"},"stores":[{"storeId":3,"name":"범석관점"}]}""")
+        login()
+        server.takeRequest()
+
+        assertTrue(gateway.changePassword(newPassword).isFailure)
+        assertEquals(1, server.requestCount)
+    }
+
+    @Test
+    fun ownPasswordChange_success_revokesAndSignsOut() {
+        signedIn()
+        ok()
+        ok()
+
+        assertEquals(PasswordChangeResult.ChangedSignedOut, changeOwn().getOrThrow())
+
+        assertEquals("/api/v1/staff/me/password", server.takeRequest().path)
+        assertEquals("/api/v1/auth/logout", server.takeRequest().path)
+        assertNull(store.load())
+        assertNull(gateway.storeName)
+        assertEquals("만료 창이 뜨면 안 된다", 0, expired)
+    }
+
+    @Test
+    fun ownPasswordChange_signsOutEvenWhenTheServerRefusesTheLogout() {
+        signedIn()
+        ok()
+        rejected(401, "AUTH_003")
+
+        assertEquals(PasswordChangeResult.ChangedSignedOut, changeOwn().getOrThrow())
+        assertNull(store.load())
+    }
+
+    @Test
+    fun ownPasswordChange_rejections_areAnswers_andKeepTheLogin() {
+        signedIn()
+
+        rejected(400, "STF001")
+        assertEquals(PasswordChangeResult.WrongCurrent, changeOwn().getOrThrow())
+        rejected(400, "STF003")
+        assertEquals(PasswordChangeResult.SameAsCurrent, changeOwn().getOrThrow())
+        rejected(423, "STF005", """{"retryAfterSeconds":27}""")
+        assertEquals(PasswordChangeResult.Locked(27), changeOwn().getOrThrow())
+
+        rejected(400, "STF002")
+        assertTrue(changeOwn().isFailure)
+        rejected(500, "C006")
+        assertTrue(changeOwn().isFailure)
+        assertNotNull("실패해도 로그인은 그대로다", store.load())
+        assertEquals(5, server.requestCount)
+    }
+
+    @Test
+    fun ownPasswordChange_withExpiredAccessToken_renewsOnceAndSendsAgain() {
+        signedIn()
+        rejected(401, "C002")
+        tokens(2)
+        ok()
+        ok()
+
+        assertEquals(PasswordChangeResult.ChangedSignedOut, changeOwn().getOrThrow())
+
+        assertEquals("Bearer access-1", server.takeRequest().getHeader("Authorization"))
+        assertEquals("/api/v1/auth/refresh", server.takeRequest().path)
+        assertEquals("Bearer access-2", server.takeRequest().getHeader("Authorization"))
     }
 
     @Test

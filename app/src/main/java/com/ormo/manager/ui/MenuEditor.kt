@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +64,7 @@ import com.ormo.manager.domain.MenuCategory
 import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.MenuOption
 import com.ormo.manager.domain.OptionGroup
+import com.ormo.manager.domain.ServerCategory
 import com.ormo.manager.domain.canAdd
 import com.ormo.manager.domain.canSave
 import com.ormo.manager.domain.formatWon
@@ -69,6 +72,7 @@ import com.ormo.manager.domain.hasDuplicateName
 import com.ormo.manager.domain.isNameTaken
 import com.ormo.manager.ui.theme.OrmoColors
 import com.ormo.manager.ui.theme.OrmoType
+import kotlinx.coroutines.launch
 
 private const val NAME_LIMIT = 20
 private const val DESCRIPTION_LIMIT = 60
@@ -85,6 +89,8 @@ internal data class MenuDraft(
     val optionGroups: List<String>,
     val visible: Boolean,
     val photo: String?,
+    /** 서버 메뉴의 분류 */
+    val categoryId: Long? = null,
 ) {
     fun toItem() = MenuItem(
         name = name.trim(),
@@ -94,6 +100,7 @@ internal data class MenuDraft(
         optionGroups = optionGroups,
         hidden = !visible,
         photo = photo,
+        categoryIds = listOfNotNull(categoryId),
     )
 
     /** 저장돼 있는 [saved]와 달라진 것이 있는지. 아직 저장한 적이 없으면(null) 늘 true */
@@ -108,9 +115,10 @@ internal fun MenuItem.toDraft() = MenuDraft(
     optionGroups = optionGroups,
     visible = !hidden,
     photo = photo,
+    categoryId = categoryIds.firstOrNull(),
 )
 
-private fun newDraft(category: MenuCategory) = MenuDraft(
+private fun newDraft(category: MenuCategory, categoryId: Long?) = MenuDraft(
     name = "",
     price = "",
     description = "",
@@ -118,6 +126,7 @@ private fun newDraft(category: MenuCategory) = MenuDraft(
     optionGroups = emptyList(),
     visible = true,
     photo = null,
+    categoryId = categoryId,
 )
 
 /**
@@ -142,6 +151,7 @@ internal fun linkedOrder(stored: List<String>?, draft: List<String>, chosen: Lis
  * @param isNew [추가하기]로 연 새 메뉴
  * @param original 고치는 메뉴. 새 메뉴면 null
  * @param onSave (이전 이름, 새 값). 이전 이름이 null이면 추가한다. 반영하지 못하면 false
+ * @param serverCategories 서버 메뉴면 서버의 분류, 앱 안의 메뉴면 null
  */
 @Composable
 fun MenuEditorPanel(
@@ -150,16 +160,32 @@ fun MenuEditorPanel(
     newCategory: MenuCategory,
     menus: List<MenuItem>,
     optionGroups: List<OptionGroup>,
-    onSave: (String?, MenuItem) -> Boolean,
+    onSave: suspend (String?, MenuItem) -> Boolean,
     onDelete: (String) -> Unit,
-    onAddOptionGroup: (OptionGroup, Set<String>) -> Boolean,
+    onAddOptionGroup: suspend (OptionGroup, Set<String>) -> Boolean,
     onNotice: (MenuNotice) -> Unit,
     onClose: () -> Unit,
     onUploadPhoto: suspend (ByteArray) -> Result<String>,
     onNoCamera: () -> Unit,
     modifier: Modifier = Modifier,
+    newCategoryId: Long? = null,
+    serverCategories: List<ServerCategory>? = null,
 ) {
-    var draft by remember { mutableStateOf(original?.toDraft() ?: newDraft(newCategory)) }
+    var draft by remember { mutableStateOf(original?.toDraft() ?: newDraft(newCategory, newCategoryId)) }
+    // 서버의 답을 기다리는 중. 같은 것을 두 번 보내지 않는다.
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    fun send(block: suspend () -> Unit) {
+        if (saving) return
+        saving = true
+        scope.launch {
+            try {
+                block()
+            } finally {
+                saving = false
+            }
+        }
+    }
     // 새 메뉴를 추가한 뒤에도 패널이 남는다. 그때 추가한 이름.
     var addedName by remember { mutableStateOf<String?>(null) }
     // 이름을 바꿔 저장한 직후 목록에서 잠깐 못 찾을 수 있어 마지막으로 본 것을 둔다.
@@ -193,24 +219,29 @@ fun MenuEditorPanel(
                 draft = draft,
                 onDraft = { draft = it },
                 // 방금 추가한 그대로면 겹치는 이름이라고 하지 않는다.
-                nameTaken = changed && menus.isNameTaken(draft.name.trim(), savedName),
-                // 바뀐 것이 없거나 사진을 올리는 동안에는 저장을 막는다.
-                canSave = changed && menus.canSave(savedName, draft.toItem()) && !photo.uploading,
+                nameTaken = changed && !saving && menus.isNameTaken(draft.name.trim(), savedName),
+                // 바뀐 것이 없거나 저장 · 사진 올리기 중에는 막는다. 분류가 있는 매장의 새 메뉴는 분류를 골라야 한다.
+                canSave = changed && menus.canSave(savedName, draft.toItem()) && !photo.uploading && !saving &&
+                    (savedName != null || serverCategories.isNullOrEmpty() || draft.categoryId != null),
                 photo = photo,
                 optionGroups = optionGroups,
                 onLink = openLink,
                 onSave = {
                     val item = draft.toItem()
-                    if (onSave(savedName, item)) {
-                        // 키보드가 알림을 가리지 않게 내린다.
-                        focusManager.clearFocus()
-                        if (isNew) addedName = item.name
-                        onNotice(if (isNew) MenuNotice.Added(item.name) else MenuNotice.Saved(item.name))
+                    val previous = savedName
+                    send {
+                        if (onSave(previous, item)) {
+                            // 키보드가 알림을 가리지 않게 내린다.
+                            focusManager.clearFocus()
+                            if (isNew) addedName = item.name
+                            onNotice(if (isNew) MenuNotice.Added(item.name) else MenuNotice.Saved(item.name))
+                        }
                     }
                 },
                 onDelete = { confirmingDelete = true },
                 onClose = onClose,
                 modifier = fill,
+                serverCategories = serverCategories,
             )
             PanelView.LINK -> {
                 BackHandler { view = PanelView.DETAIL }
@@ -221,15 +252,19 @@ fun MenuEditorPanel(
                     linked = linked,
                     onToggle = { linked = if (it in linked) linked - it else linked + it },
                     onNewOption = { view = PanelView.NEW_OPTION },
-                    canApply = linked.toSet() != draft.optionGroups.toSet(),
+                    canApply = linked.toSet() != draft.optionGroups.toSet() && !saving,
                     onApply = {
                         val ordered = linkedOrder(saved?.optionGroups, draft.optionGroups, linked)
                         // 방금 추가한 메뉴만 바로 저장한다. 그 밖에는 [저장하기] · [추가하기]에서 반영한다.
                         val justAdded = existing?.takeIf { isNew }
-                        if (justAdded == null || onSave(justAdded.name, justAdded.copy(optionGroups = ordered))) {
-                            draft = draft.copy(optionGroups = ordered)
-                            linked = ordered
-                            onNotice(MenuNotice.Linked(menuName, ordered.size))
+                        send {
+                            if (justAdded == null ||
+                                onSave(justAdded.name, justAdded.copy(optionGroups = ordered))
+                            ) {
+                                draft = draft.copy(optionGroups = ordered)
+                                linked = ordered
+                                onNotice(MenuNotice.Linked(menuName, ordered.size))
+                            }
                         }
                     },
                     onBack = { view = PanelView.DETAIL },
@@ -258,7 +293,13 @@ fun MenuEditorPanel(
                                     draft = draft.copy(optionGroups = draft.optionGroups + group.name)
                                     linked = linked + group.name
                                 }
-                                onNotice(MenuNotice.OptionAdded(group.name))
+                                onNotice(
+                                    if (serverCategories != null && others.isEmpty()) {
+                                        MenuNotice.OptionKept(group.name)
+                                    } else {
+                                        MenuNotice.OptionAdded(group.name)
+                                    },
+                                )
                             }
                         }
                     },
@@ -318,6 +359,7 @@ private fun MenuDetail(
     onDelete: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier,
+    serverCategories: List<ServerCategory>?,
 ) {
     // 숨긴 메뉴는 "고객에게 보이기"를 스크롤 없이 보이게 맨 위에 둔다.
     val visibilityOnTop = original?.hidden == true
@@ -393,14 +435,25 @@ private fun MenuDetail(
                 }
             }
         }
-        Labeled(stringResource(R.string.field_category)) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.selectableGroup(),
-            ) {
-                MenuCategory.entries.forEach {
-                    SelectChip(stringResource(categoryRes(it)), draft.category == it) {
-                        onDraft(draft.copy(category = it))
+        // 서버에 분류가 없는 매장은 고를 것이 없다.
+        if (serverCategories == null || serverCategories.isNotEmpty()) {
+            Labeled(stringResource(R.string.field_category)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .horizontalScroll(rememberScrollState())
+                        .selectableGroup(),
+                ) {
+                    if (serverCategories == null) {
+                        MenuCategory.entries.forEach {
+                            SelectChip(stringResource(categoryRes(it)), draft.category == it) {
+                                onDraft(draft.copy(category = it))
+                            }
+                        }
+                    } else {
+                        serverCategories.forEach {
+                            SelectChip(it.name, draft.categoryId == it.id) { onDraft(draft.copy(categoryId = it.id)) }
+                        }
                     }
                 }
             }
@@ -411,7 +464,11 @@ private fun MenuDetail(
                 action = stringResource(R.string.add_option),
                 onAction = onLink,
             )
-            val linked = draft.optionGroups.mapNotNull { name -> optionGroups.firstOrNull { it.name == name } }
+            // 서버 메뉴는 이 메뉴에 저장한 추가금을 먼저 보인다.
+            val linked = draft.optionGroups.mapNotNull { name ->
+                original?.ownOptionGroups?.firstOrNull { it.name == name }
+                    ?: optionGroups.firstOrNull { it.name == name }
+            }
             if (linked.isEmpty()) {
                 NoOptions()
             } else {
@@ -504,10 +561,12 @@ fun NewOptionPanel(
     menus: List<MenuItem>,
     optionGroups: List<OptionGroup>,
     preselected: Set<String>,
-    onAdd: (OptionGroup, Set<String>) -> Boolean,
+    onAdd: suspend (OptionGroup, Set<String>) -> Boolean,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var saving by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     var name by remember { mutableStateOf("") }
     var required by remember { mutableStateOf(false) }
     var items by remember { mutableStateOf(listOf(ItemDraft(), ItemDraft())) }
@@ -522,7 +581,8 @@ fun NewOptionPanel(
     // 방금 추가한 그대로면 다시 추가하지 않고, 겹치는 이름이라고도 하지 않는다.
     var added by remember { mutableStateOf<OptionGroup?>(null) }
     val changed = group != added
-    val duplicated = changed && optionGroups.hasDuplicateName(group.name, group.options.map { it.name })
+    val duplicated = changed && !saving &&
+        optionGroups.hasDuplicateName(group.name, group.options.map { it.name })
     val focusManager = LocalFocusManager.current
 
     Panel(
@@ -534,12 +594,21 @@ fun NewOptionPanel(
                 text = stringResource(R.string.action_add),
                 tone = ButtonTone.BRAND,
                 onClick = {
-                    if (onAdd(group, chosen)) {
-                        added = group
-                        focusManager.clearFocus()
+                    saving = true
+                    val sent = group
+                    val menusToLink = chosen
+                    scope.launch {
+                        try {
+                            if (onAdd(sent, menusToLink)) {
+                                added = sent
+                                focusManager.clearFocus()
+                            }
+                        } finally {
+                            saving = false
+                        }
                     }
                 },
-                enabled = changed && optionGroups.canAdd(group),
+                enabled = changed && !saving && optionGroups.canAdd(group),
                 modifier = Modifier.weight(1f),
             )
         },

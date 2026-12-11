@@ -31,6 +31,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.ormo.manager.R
+import com.ormo.manager.domain.RETRY_LOCK_SECONDS
 import com.ormo.manager.ui.theme.OrmoColors
 import com.ormo.manager.ui.theme.OrmoType
 
@@ -39,13 +40,15 @@ import com.ormo.manager.ui.theme.OrmoType
 fun PinDialog(
     prompt: PinPrompt,
     now: Long,
+    busy: Boolean,
+    unavailable: Boolean,
     onSubmit: (String) -> Unit,
     onClose: () -> Unit,
 ) {
     var digits by remember(prompt) { mutableStateOf("") }
     val errors = prompt.errors
     val lockedSeconds = (prompt as? PinPrompt.Verify)?.lockedUntil
-        ?.let { ((it - now + 999) / 1000).toInt() }
+        ?.let { ((it - now + 999) / 1000).toInt().coerceAtMost(RETRY_LOCK_SECONDS) }
         ?.takeIf { it > 0 }
 
     // 틀리면 점이 좌우로 흔들린다.
@@ -82,6 +85,7 @@ fun PinDialog(
                 )
                 val message = when {
                     lockedSeconds != null -> stringResource(R.string.pin_locked, lockedSeconds)
+                    unavailable && digits.isEmpty() -> stringResource(R.string.pin_unavailable)
                     errors > 0 && digits.isEmpty() -> stringResource(R.string.pin_mismatch)
                     else -> null
                 }
@@ -113,7 +117,7 @@ fun PinDialog(
                 }
             }
 
-            val enabled = lockedSeconds == null
+            val enabled = lockedSeconds == null && !busy
             val press: (Char) -> Unit = { digit ->
                 if (digits.length < PIN_LENGTH) {
                     digits += digit

@@ -21,7 +21,6 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ormo.manager.data.InMemorySalesSource
-import com.ormo.manager.data.UnavailableSalesSource
 import com.ormo.manager.network.ServerConfig
 import com.ormo.manager.data.LocalMenuPhotoStore
 import com.ormo.manager.domain.ORMO_BUSINESS_INFO
@@ -68,19 +67,21 @@ class MainActivity : ComponentActivity() {
             OrmoTheme {
                 val app = application as OrmoApplication
                 // 서버를 쓸지는 ServerConfig.USE_SERVER
-                val loginViewModel: LoginViewModel = viewModel { LoginViewModel(app.authGateway) }
+                val loginViewModel: LoginViewModel = viewModel { LoginViewModel(app.authGateway, app.loginAttempts) }
                 val auth by loginViewModel.uiState.collectAsStateWithLifecycle()
+                // 2차 비밀번호는 로그인한 계정 것이다. 로그인 화면으로 나오면(로그아웃 · 비밀번호 변경 · 만료) 비운다.
+                val pinViewModel: PinViewModel = viewModel { PinViewModel(app.pinGateway, app.pinAttempts) }
                 if (auth.step != AuthStep.SIGNED_IN) {
+                    LaunchedEffect(Unit) { pinViewModel.reset() }
                     AuthScreen(viewModel = loginViewModel, businessInfo = ORMO_BUSINESS_INFO)
                 } else {
                     // 주문 데이터는 로그인한 뒤에 만든다(자동 취소 시간이 로그인 화면에서 흐르지 않게).
                     val viewModel: OrderViewModel = viewModel(factory = OrderViewModel.Factory)
-                    val pinViewModel: PinViewModel = viewModel { PinViewModel() }
                     val settingsViewModel: SettingsViewModel = viewModel { SettingsViewModel(app.pickupHoldGateway) }
                     val serviceViewModel: ServiceViewModel = viewModel { ServiceViewModel(app.serviceStatus) }
-                    // 매출 API가 생기면(B24) 서버 구현으로 바꾼다.
+                    // 서버를 쓰면 서버 매출(B24). BE `develop`에 매출 API가 반영되기 전에는 "불러오지 못했어요"가 보인다.
                     val salesViewModel: SalesViewModel = viewModel {
-                        SalesViewModel(if (ServerConfig.USE_SERVER) UnavailableSalesSource else InMemorySalesSource())
+                        SalesViewModel(if (ServerConfig.USE_SERVER) app.salesSource else InMemorySalesSource())
                     }
                     // 백엔드를 붙일 때 사진 올리기 구현으로 바꾼다.
                     val photoStore = remember { LocalMenuPhotoStore(File(cacheDir, "menu_photos")) }

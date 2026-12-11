@@ -199,6 +199,8 @@ fun RejectDialog(
     onDismiss: () -> Unit,
     /** false면 "오늘만 품절로 바꾸기"를 보이지 않는다(품절을 서버에 보내지 못할 때). */
     offerSoldOut: Boolean = true,
+    /** 옛 서버의 품절은 자동으로 풀리지 않으므로 false면 "오늘만"이라고 하지 않는다. */
+    soldOutTodayOnly: Boolean = true,
 ) {
     var selected by rememberSaveable { mutableStateOf<RejectReason?>(null) }
     val menus = if (offerSoldOut) order.lines.map { it.name }.distinct() else emptyList()
@@ -234,7 +236,10 @@ fun RejectDialog(
             if (selected == RejectReason.OUT_OF_STOCK) {
                 menus.forEach { menu ->
                     CheckRow(
-                        text = stringResource(R.string.sold_out_today, menu),
+                        text = stringResource(
+                            if (soldOutTodayOnly) R.string.sold_out_today else R.string.sold_out_until_released,
+                            menu,
+                        ),
                         checked = menu !in unchecked,
                         onToggle = { unchecked = if (menu in unchecked) unchecked - menu else unchecked + menu },
                     )

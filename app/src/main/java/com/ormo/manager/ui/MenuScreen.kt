@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -57,6 +58,7 @@ import com.ormo.manager.domain.MenuCategory
 import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.OptionGroup
 import com.ormo.manager.domain.OptionSale
+import com.ormo.manager.domain.ServerCategory
 import com.ormo.manager.domain.namesUsing
 import com.ormo.manager.domain.saleState
 import com.ormo.manager.domain.formatWon
@@ -86,6 +88,9 @@ sealed interface MenuNotice {
     /** @param count 연결한 옵션 수. 0이면 모두 해제한 것 */
     data class Linked(val menuName: String, val count: Int) : MenuNotice
     data class OptionAdded(val name: String) : MenuNotice
+
+    /** 연결한 메뉴가 아직 없어 서버에 보내지 않았다. */
+    data class OptionKept(val name: String) : MenuNotice
 }
 
 /** 추가·수정·삭제를 열 수 있는 조건: 마감 + 2차 비밀번호 */
@@ -100,9 +105,9 @@ class MenuActions(
     val onSoldOutChange: (String, Boolean) -> Unit,
     val onOptionSoldOutChange: (String, Boolean) -> Unit,
     val onOptionMenuSoldOutChange: (String, String, Boolean) -> Unit,
-    val onSaveMenu: (String?, MenuItem) -> Boolean,
+    val onSaveMenu: suspend (String?, MenuItem) -> Boolean,
     val onDeleteMenu: (String) -> Unit,
-    val onAddOptionGroup: (OptionGroup, Set<String>) -> Boolean,
+    val onAddOptionGroup: suspend (OptionGroup, Set<String>) -> Boolean,
     val onNotice: (MenuNotice) -> Unit,
     val onUploadPhoto: suspend (ByteArray) -> Result<String>,
     val onNoCamera: () -> Unit,
@@ -111,13 +116,19 @@ class MenuActions(
 )
 
 /**
- * 서버의 메뉴를 보여줄 때. 가격과 카테고리를 몰라 칸을 비우고 한 목록으로 보이며, 추가 · 수정은 할 수 없다.
+ * 서버의 메뉴를 보여줄 때. 옛 서버([editable]이 false)는 가격과 분류를 몰라 칸을 비우고 한 목록으로 보이며,
+ * 추가 · 수정은 할 수 없다.
  */
 class ServerMenuView(
     val load: MenuLoad,
     val onRetry: () -> Unit,
     val onEditUnavailable: () -> Unit,
+    val editable: Boolean = false,
+    val categories: List<ServerCategory> = emptyList(),
 )
+
+/** 어느 분류에도 없는 서버 메뉴를 모은 칩 */
+private const val UNCATEGORIZED = -1L
 
 /**
  * 메뉴 관리(Figma 3.2). 품절 스위치는 영업 중에도 바로 저장하고 비밀번호를 묻지 않는다.
@@ -137,6 +148,20 @@ fun MenuScreen(
 ) {
     var section by rememberSaveable { mutableStateOf(MenuSection.ITEMS) }
     var category by rememberSaveable { mutableStateOf(MenuCategory.COFFEE) }
+    var serverCategory by rememberSaveable { mutableStateOf<Long?>(null) }
+    val serverCategories = server?.categories.orEmpty()
+    fun uncategorized(menu: MenuItem) = serverCategories.none { it.id in menu.categoryIds }
+    val hasUncategorized = serverCategories.isNotEmpty() && menus.any(::uncategorized)
+    // 고른 분류가 없어졌으면 첫 분류를 보인다. 서버에 분류가 없으면 null(한 목록)
+    val shownCategory = serverCategory?.takeIf { id ->
+        serverCategories.any { it.id == id } || (id == UNCATEGORIZED && hasUncategorized)
+    } ?: serverCategories.firstOrNull()?.id
+    fun inShownCategory(menu: MenuItem): Boolean = when {
+        server == null -> menu.category == category
+        shownCategory == null -> true
+        shownCategory == UNCATEGORIZED -> uncategorized(menu)
+        else -> shownCategory in menu.categoryIds
+    }
     var editor by remember { mutableStateOf<Editor?>(null) }
     var pending by remember { mutableStateOf<Editor?>(null) }
     // 다른 것을 열 때만 패널의 입력 상태를 새로 만든다. 이름을 바꿔 저장해도 같은 패널이다.
@@ -149,7 +174,7 @@ fun MenuScreen(
 
     fun open(target: Editor) {
         when {
-            server != null -> server.onEditUnavailable()
+            server != null && !server.editable -> server.onEditUnavailable()
             !access.canEdit -> access.onLocked()
             access.unlocked -> show(target)
             else -> {
@@ -206,16 +231,33 @@ fun MenuScreen(
                 when (section) {
                     MenuSection.ITEMS -> {
                         Toolbar(stringResource(R.string.add_menu), { open(Editor.Menu(null)) }) {
-                            if (server == null) MenuCategory.entries.forEach {
-                                SelectChip(
-                                    text = stringResource(categoryRes(it)),
-                                    selected = category == it,
-                                    textStyle = OrmoType.BodyMdMedium,
-                                ) { category = it }
+                            if (server == null) {
+                                MenuCategory.entries.forEach {
+                                    SelectChip(
+                                        text = stringResource(categoryRes(it)),
+                                        selected = category == it,
+                                        textStyle = OrmoType.BodyMdMedium,
+                                    ) { category = it }
+                                }
+                            } else {
+                                serverCategories.forEach {
+                                    SelectChip(
+                                        text = it.name,
+                                        selected = shownCategory == it.id,
+                                        textStyle = OrmoType.BodyMdMedium,
+                                    ) { serverCategory = it.id }
+                                }
+                                if (hasUncategorized) {
+                                    SelectChip(
+                                        text = stringResource(R.string.category_none),
+                                        selected = shownCategory == UNCATEGORIZED,
+                                        textStyle = OrmoType.BodyMdMedium,
+                                    ) { serverCategory = UNCATEGORIZED }
+                                }
                             }
                         }
                         MenuList(
-                            menus = menus.filter { server != null || it.category == category },
+                            menus = menus.filter(::inShownCategory),
                             selected = null,
                             onSoldOutChange = actions.onSoldOutChange,
                             onOpen = { open(Editor.Menu(it)) },
@@ -247,7 +289,7 @@ fun MenuScreen(
                 when (opened) {
                     is Editor.Menu -> {
                         MenuList(
-                            menus = menus.filter { it.category == category },
+                            menus = menus.filter(::inShownCategory),
                             selected = opened.original,
                             onSoldOutChange = actions.onSoldOutChange,
                             onOpen = { open(Editor.Menu(it)) },
@@ -262,6 +304,8 @@ fun MenuScreen(
                                 isNew = opened.original == null,
                                 original = original,
                                 newCategory = category,
+                                newCategoryId = shownCategory?.takeIf { it != UNCATEGORIZED },
+                                serverCategories = server?.categories,
                                 menus = menus,
                                 optionGroups = optionGroups,
                                 onSave = { previous, item ->
@@ -269,6 +313,7 @@ fun MenuScreen(
                                         if (done) {
                                             // 저장한 메뉴가 왼쪽 목록에 보이게 한다.
                                             category = item.category
+                                            item.categoryIds.firstOrNull()?.let { serverCategory = it }
                                             if (opened.original != null) editor = Editor.Menu(item.name)
                                         }
                                     }
@@ -331,7 +376,15 @@ fun MenuScreen(
                             preselected = emptySet(),
                             onAdd = { group, linked ->
                                 actions.onAddOptionGroup(group, linked).also { done ->
-                                    if (done) actions.onNotice(MenuNotice.OptionAdded(group.name))
+                                    if (done) {
+                                        actions.onNotice(
+                                            if (server != null && linked.isEmpty()) {
+                                                MenuNotice.OptionKept(group.name)
+                                            } else {
+                                                MenuNotice.OptionAdded(group.name)
+                                            },
+                                        )
+                                    }
                                 }
                             },
                             onClose = close,
@@ -352,13 +405,16 @@ private fun Toolbar(addText: String, onAdd: () -> Unit, chips: @Composable () ->
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         modifier = Modifier.fillMaxWidth(),
     ) {
+        // 서버의 분류가 많으면 칩 줄을 옆으로 밀어 본다.
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            modifier = Modifier.selectableGroup(),
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState())
+                .selectableGroup(),
         ) {
             chips()
         }
-        Spacer(Modifier.weight(1f))
         AddButton(addText, onAdd)
     }
 }
@@ -412,8 +468,8 @@ private fun MenuList(
     }
 }
 
-/** 서버 메뉴는 가격을 몰라 비운다. */
-private fun menuPrice(menu: MenuItem): String = if (menu.serverId == null) formatWon(menu.price) else ""
+/** 옛 서버의 메뉴는 가격을 몰라 비운다. */
+private fun menuPrice(menu: MenuItem): String = if (menu.price > 0) formatWon(menu.price) else ""
 
 /** 두 칸: 왼쪽은 앞의 그룹들, 오른쪽은 마지막 그룹. 칸이 넘치면 칸 안에서 스크롤한다. */
 @Composable
@@ -485,6 +541,8 @@ private fun OptionColumn(
                             title = option.name,
                             subtitle = if (group.partial) {
                                 stringResource(R.string.option_subtitle_no_price, linked.size)
+                            } else if (option.priceVaries) {
+                                stringResource(R.string.option_subtitle_price_varies, linked.size)
                             } else {
                                 stringResource(R.string.option_subtitle, formatWon(option.extraPrice), linked.size)
                             },

@@ -3,8 +3,9 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-val realBackend = providers.gradleProperty("ormo.realBackend").orElse("false").get()
-require(realBackend == "true" || realBackend == "false") {
+// 지정하지 않으면 debug는 예시 데이터, release는 실제 서버를 쓴다.
+val realBackend: String? = providers.gradleProperty("ormo.realBackend").orNull
+require(realBackend == null || realBackend == "true" || realBackend == "false") {
     "ormo.realBackend must be true or false."
 }
 
@@ -21,12 +22,13 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
-        buildConfigField("boolean", "USE_REAL_BACKEND", realBackend)
+        buildConfigField("boolean", "USE_REAL_BACKEND", realBackend ?: "false")
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            buildConfigField("boolean", "USE_REAL_BACKEND", realBackend ?: "true")
         }
     }
 

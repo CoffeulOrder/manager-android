@@ -35,6 +35,7 @@ class KeystoreSessionStore(context: Context) : SessionStore {
         val staffName: String?,
         val storeId: Long?,
         val storeName: String?,
+        val role: String?,
     )
 
     override fun load(): StaffSession? {
@@ -51,6 +52,7 @@ class KeystoreSessionStore(context: Context) : SessionStore {
                 staffName = saved.staffName!!,
                 storeId = saved.storeId!!,
                 storeName = saved.storeName!!,
+                role = saved.role,
             )
         }.getOrNull()
         if (session == null) clear()

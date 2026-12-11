@@ -58,14 +58,14 @@ class SettingsViewModel(private val pickupHoldGateway: PickupHoldGateway? = null
         }
     }
 
-    fun savePickupHold(minutes: Int, days: List<PickupHoldDay>, onSaved: () -> Unit) {
+    fun savePickupHold(minutes: Int, days: List<PickupHoldDay>, holiday: PickupHoldDay?, onSaved: () -> Unit) {
         val gateway = pickupHoldGateway ?: return
         val current = holdState.value
         val settings = current.settings ?: return
         if (current.saving) return
         holdState.value = PickupHoldState(settings = settings, saving = true)
         saveJob = viewModelScope.launch {
-            gateway.save(minutes, days).fold(
+            gateway.save(minutes, days, holiday).fold(
                 onSuccess = {
                     holdState.value = PickupHoldState(settings = it)
                     onSaved()

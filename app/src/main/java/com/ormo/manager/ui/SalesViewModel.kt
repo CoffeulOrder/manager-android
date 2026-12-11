@@ -3,6 +3,7 @@ package com.ormo.manager.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.ormo.manager.data.InMemorySalesSource
+import com.ormo.manager.data.PinProofRequired
 import com.ormo.manager.data.SalesSource
 import com.ormo.manager.domain.DaySales
 import java.time.LocalDate
@@ -20,6 +21,9 @@ sealed interface SalesLoad {
 
     /** 불러오지 못했다. 0원을 대신 보여주지 않는다. */
     data object Failed : SalesLoad
+
+    /** 2차 비밀번호 확인이 끝났다. 화면은 실패처럼 보이고, 다시 묻는다. */
+    data object PinRequired : SalesLoad
 }
 
 /** 매출 조회(Figma 6.1) */
@@ -38,7 +42,7 @@ class SalesViewModel(private val source: SalesSource) : ViewModel() {
         job = viewModelScope.launch {
             state.value = source.load(dates, today).fold(
                 onSuccess = { SalesLoad.Loaded(dates, it) },
-                onFailure = { SalesLoad.Failed },
+                onFailure = { if (it is PinProofRequired) SalesLoad.PinRequired else SalesLoad.Failed },
             )
         }
     }

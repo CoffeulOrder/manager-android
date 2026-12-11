@@ -5,6 +5,9 @@ import androidx.lifecycle.viewModelScope
 import com.ormo.manager.auth.AuthGateway
 import com.ormo.manager.auth.LoginResult
 import com.ormo.manager.auth.PasswordChangeResult
+import com.ormo.manager.domain.AttemptLimit
+import com.ormo.manager.domain.AttemptStore
+import com.ormo.manager.domain.MemoryAttemptStore
 import com.ormo.manager.domain.isValidPassword
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,7 +17,10 @@ import kotlinx.coroutines.launch
 
 enum class AuthStep { SIGNED_OUT, CHANGE_PASSWORD, SIGNED_IN }
 
-enum class LoginError { REJECTED, LOCKED, UNAVAILABLE }
+enum class LoginError { REJECTED, LOCKED, UNUSABLE, UNAVAILABLE }
+
+/** 로그인 화면 위에 한 번 알릴 일 */
+enum class LoginNotice { PASSWORD_CHANGED }
 
 data class LoginUiState(
     val step: AuthStep = AuthStep.SIGNED_OUT,
@@ -25,12 +31,15 @@ data class LoginUiState(
     val lockedUntil: Long? = null,
     /** 틀릴 때마다 늘어난다. 화면은 비밀번호 칸을 비우고 커서를 옮긴다. */
     val rejections: Int = 0,
-    val passwordChangeFailed: Boolean = false,
+    /** 첫 로그인 비밀번호 바꾸기에서 안 된 이유 */
+    val passwordChangeError: PasswordChangeError? = null,
+    /** 비밀번호를 바꾸고 로그아웃됐을 때 */
+    val notice: LoginNotice? = null,
     /** 로그인한 매장 이름. null이면 화면의 기본 이름을 쓴다. */
     val storeName: String? = null,
 )
 
-enum class PasswordChangeError { WRONG_CURRENT, UNAVAILABLE }
+enum class PasswordChangeError { WRONG_CURRENT, SAME_AS_CURRENT, LOCKED, UNAVAILABLE }
 
 /** 설정의 비밀번호 바꾸기 */
 data class PasswordChangeUiState(
@@ -50,12 +59,19 @@ data class PasswordChangeUiState(
  */
 class LoginViewModel(
     private val gateway: AuthGateway,
+    attempts: AttemptStore = MemoryAttemptStore(),
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ViewModel() {
 
+    /** 서버는 없는 아이디를 세지 않으므로 앱도 센다. 로그인에 성공하면 처음부터 다시 센다. */
+    private val limit = AttemptLimit(attempts, clock)
+
     // 저장해 둔 로그인이 있으면 로그인 화면을 건너뛴다(30일 유지).
     private val state = MutableStateFlow(
-        gateway.storeName?.let { LoginUiState(step = AuthStep.SIGNED_IN, storeName = it) } ?: LoginUiState(),
+        gateway.storeName?.let { LoginUiState(step = AuthStep.SIGNED_IN, storeName = it) }
+            // 기다리는 중에 앱을 껐다 켰으면 이어서 기다린다.
+            ?: limit.lockedUntil()?.let { LoginUiState(error = LoginError.LOCKED, lockedUntil = it) }
+            ?: LoginUiState(),
     )
     val uiState: StateFlow<LoginUiState> = state.asStateFlow()
 
@@ -72,23 +88,26 @@ class LoginViewModel(
         val current = state.value
         if (current.step != AuthStep.SIGNED_OUT || current.inProgress) return
         if (current.error == LoginError.LOCKED || id.isBlank() || password.isEmpty()) return
-        state.value = current.copy(inProgress = true)
+        state.value = current.copy(inProgress = true, notice = null)
         viewModelScope.launch {
             val result = gateway.login(id.trim(), password).getOrNull()
             val before = state.value.copy(inProgress = false)
             state.value = when (result) {
-                is LoginResult.Success -> LoginUiState(
-                    step = if (result.firstLogin) AuthStep.CHANGE_PASSWORD else AuthStep.SIGNED_IN,
-                    storeName = gateway.storeName,
-                )
-                LoginResult.Rejected -> before.copy(
-                    error = LoginError.REJECTED,
-                    rejections = before.rejections + 1,
-                )
+                is LoginResult.Success -> {
+                    limit.clear()
+                    LoginUiState(
+                        step = if (result.firstLogin) AuthStep.CHANGE_PASSWORD else AuthStep.SIGNED_IN,
+                        storeName = gateway.storeName,
+                    )
+                }
+                LoginResult.Rejected -> limit.fail()
+                    ?.let { before.copy(error = LoginError.LOCKED, lockedUntil = it) }
+                    ?: before.copy(error = LoginError.REJECTED, rejections = before.rejections + 1)
                 is LoginResult.Locked -> before.copy(
                     error = LoginError.LOCKED,
-                    lockedUntil = clock() + result.retryAfterSeconds * 1_000L,
+                    lockedUntil = limit.lock(result.retryAfterSeconds),
                 )
+                LoginResult.Unusable -> before.copy(error = LoginError.UNUSABLE)
                 null -> before.copy(error = LoginError.UNAVAILABLE)
             }
         }
@@ -112,13 +131,17 @@ class LoginViewModel(
         val current = state.value
         if (current.step != AuthStep.CHANGE_PASSWORD || current.inProgress) return
         if (!isValidPassword(newPassword) || newPassword != confirm) return
-        state.value = current.copy(inProgress = true, passwordChangeFailed = false)
+        state.value = current.copy(inProgress = true, passwordChangeError = null)
         viewModelScope.launch {
-            val changed = gateway.changePassword(newPassword).isSuccess
-            state.value = if (changed) {
-                LoginUiState(step = AuthStep.SIGNED_IN, storeName = gateway.storeName)
-            } else {
-                state.value.copy(inProgress = false, passwordChangeFailed = true)
+            val result = gateway.changePassword(newPassword).getOrNull()
+            state.value = when (result) {
+                PasswordChangeResult.Changed -> LoginUiState(step = AuthStep.SIGNED_IN, storeName = gateway.storeName)
+                PasswordChangeResult.ChangedSignedOut -> LoginUiState(notice = LoginNotice.PASSWORD_CHANGED)
+                PasswordChangeResult.SameAsCurrent ->
+                    state.value.copy(inProgress = false, passwordChangeError = PasswordChangeError.SAME_AS_CURRENT)
+                is PasswordChangeResult.Locked ->
+                    state.value.copy(inProgress = false, passwordChangeError = PasswordChangeError.LOCKED)
+                else -> state.value.copy(inProgress = false, passwordChangeError = PasswordChangeError.UNAVAILABLE)
             }
         }
     }
@@ -142,10 +165,20 @@ class LoginViewModel(
         val current = password.value
         if (state.value.step != AuthStep.SIGNED_IN || !current.open || current.inProgress) return
         if (currentPassword.isEmpty() || !isValidPassword(newPassword) || newPassword != confirm) return
+        if (newPassword == currentPassword) {
+            password.value = current.copy(error = PasswordChangeError.SAME_AS_CURRENT)
+            return
+        }
         password.value = current.copy(inProgress = true, error = null)
         passwordJob = viewModelScope.launch {
             val result = gateway.changePasswordWithCurrent(currentPassword, newPassword).getOrNull()
             val before = password.value.copy(inProgress = false)
+            if (result == PasswordChangeResult.ChangedSignedOut) {
+                // 서버가 로그인을 끊었다. 창을 닫았어도 바뀐 것이므로 로그인 화면으로 보낸다.
+                password.value = PasswordChangeUiState()
+                state.value = LoginUiState(notice = LoginNotice.PASSWORD_CHANGED)
+                return@launch
+            }
             password.value = when {
                 result == PasswordChangeResult.Changed -> PasswordChangeUiState(changed = true)
                 !before.open -> before
@@ -153,6 +186,8 @@ class LoginViewModel(
                     error = PasswordChangeError.WRONG_CURRENT,
                     rejections = before.rejections + 1,
                 )
+                result == PasswordChangeResult.SameAsCurrent -> before.copy(error = PasswordChangeError.SAME_AS_CURRENT)
+                result is PasswordChangeResult.Locked -> before.copy(error = PasswordChangeError.LOCKED)
                 else -> before.copy(error = PasswordChangeError.UNAVAILABLE)
             }
         }

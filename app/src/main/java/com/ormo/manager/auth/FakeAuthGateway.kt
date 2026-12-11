@@ -29,9 +29,9 @@ class FakeAuthGateway : AuthGateway {
         return Result.success(result)
     }
 
-    override suspend fun changePassword(newPassword: String): Result<Unit> {
+    override suspend fun changePassword(newPassword: String): Result<PasswordChangeResult> {
         firstLogin = false
-        return Result.success(Unit)
+        return Result.success(PasswordChangeResult.Changed)
     }
 
     override suspend fun changePasswordWithCurrent(

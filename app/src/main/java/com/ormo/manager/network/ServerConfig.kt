@@ -10,8 +10,9 @@ object ServerConfig {
     const val BASE_URL = "https://api.orso.it.kr"
 
     /**
-     * 실제 서버 사용은 빌드 시 -Pormo.realBackend=true로 선택한다.
-     * false면 아무 값이나 통과하는 임시 로그인과 예시 데이터다. true여도 메뉴 추가 · 수정과 매출은 아직 연결 전이다.
+     * release 빌드는 실제 서버를 쓰고, debug 빌드는 -Pormo.realBackend=true를 줄 때만 쓴다.
+     * false면 아무 값이나 통과하는 임시 로그인과 예시 데이터다. true여도 메뉴 추가 · 수정은 서버에 API가 없고,
+     * 매출은 BE에 매출 API가 반영되기 전에는 불러오지 못한다(docs/BE-화면-차이.md의 연결 현황).
      * true에서 영업 상태를 바꾸거나 주문을 처리하면 실제 서버의 값이 바뀌고 고객에게 알림이 갈 수 있다.
      */
     const val USE_SERVER = BuildConfig.USE_REAL_BACKEND

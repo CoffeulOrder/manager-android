@@ -1,5 +1,6 @@
 package com.ormo.manager.data
 
+import com.ormo.manager.domain.PauseReason
 import com.ormo.manager.network.ApiClient
 import com.ormo.manager.network.ApiException
 import kotlinx.coroutines.runBlocking
@@ -10,6 +11,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.time.OffsetDateTime
 
 /** 응답 모양은 백엔드 코드를 따른 시험용 값이다. */
 class ServerStoreGatewayTest {
@@ -42,7 +44,7 @@ class ServerStoreGatewayTest {
                {"storeId":3,"name":"이 매장","schoolName":"학교","status":"PAUSED"}]}""",
         )
 
-        assertEquals(RemoteStoreStatus.PAUSED, gateway.fetchStatus().getOrThrow())
+        assertEquals(RemoteStore(RemoteStoreStatus.PAUSED), gateway.fetchStatus().getOrThrow())
 
         val request = server.takeRequest()
         assertEquals("GET", request.method)
@@ -73,6 +75,29 @@ class ServerStoreGatewayTest {
                 """{"status":"CLOSED","force":false}""",
             ),
             sent.map { it.body.readUtf8() },
+        )
+    }
+
+    @Test
+    fun pause_isSentAndReadBackWithItsTimeAndReason() = runBlocking {
+        val paused = """"status":"PAUSED","pauseUntil":"2026-12-09T15:30:00+09:00","pauseReason":"BUSY""""
+        respond(200, """{"code":"SUCCESS","data":{"storeId":3,$paused}}""")
+        respond(200, """{"code":"SUCCESS","data":[{"storeId":3,$paused}]}""")
+        respond(200, """{"code":"SUCCESS","data":[{"storeId":3,"status":"OPEN","pauseUntil":null,"pauseReason":null}]}""")
+        val expected = RemoteStore(
+            status = RemoteStoreStatus.PAUSED,
+            pauseUntil = OffsetDateTime.parse("2026-12-09T15:30:00+09:00").toInstant().toEpochMilli(),
+            pauseReason = PauseReason.BUSY,
+            tracksPause = true,
+        )
+
+        assertEquals(expected, gateway.changeStatus(RemoteStoreStatus.PAUSED, 30, PauseReason.BUSY).getOrThrow())
+        assertEquals(expected, gateway.fetchStatus().getOrThrow())
+        assertEquals(RemoteStore(RemoteStoreStatus.OPEN, tracksPause = true), gateway.fetchStatus().getOrThrow())
+
+        assertEquals(
+            """{"status":"PAUSED","force":false,"pauseMinutes":30,"pauseReason":"BUSY"}""",
+            server.takeRequest().body.readUtf8(),
         )
     }
 

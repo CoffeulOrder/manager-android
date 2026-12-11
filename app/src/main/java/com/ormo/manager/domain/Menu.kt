@@ -3,6 +3,9 @@ package com.ormo.manager.domain
 /** 메뉴 카테고리. 선언 순서가 칩 표시 순서다. */
 enum class MenuCategory { COFFEE, DESSERT, ADE, SMOOTHIE, DRINK }
 
+/** 서버의 메뉴 분류 */
+data class ServerCategory(val id: Long, val name: String)
+
 /** 옵션 하나. 서버 id가 없어 이름이 곧 식별자라 그룹이 달라도 겹치지 않는다. */
 data class MenuOption(
     val name: String,
@@ -16,6 +19,8 @@ data class MenuOption(
     val menus: List<String>? = null,
     /** 서버 옵션의 식별자. null이면 이름이 곧 식별자다. */
     val key: String? = null,
+    /** 추가 금액이 메뉴마다 다르다. [extraPrice]는 가장 많은 값이다. */
+    val priceVaries: Boolean = false,
 ) {
     val id: String get() = key ?: name
 }
@@ -26,7 +31,7 @@ data class OptionGroup(
     val options: List<MenuOption>,
     /** 고를 수 있는 최대 개수. null이면 표시하지 않는다. */
     val maxCount: Int? = null,
-    /** 서버에서 받은 그룹. 필수 여부와 추가 금액을 몰라 보이지 않는다. */
+    /** 옛 서버에서 받은 그룹. 필수 여부와 추가 금액을 몰라 보이지 않는다. */
     val partial: Boolean = false,
 )
 
@@ -45,8 +50,12 @@ data class MenuItem(
     val hidden: Boolean = false,
     /** 메뉴 사진(선택). 지금은 앱 캐시의 파일 경로, 서버를 붙이면 서버가 주는 값 */
     val photo: String? = null,
-    /** 서버의 메뉴 번호. 있으면 서버 메뉴이며 가격 · 카테고리를 모른다(B18). */
+    /** 서버의 메뉴 번호. 있으면 서버 메뉴이며 분류는 [category]가 아니라 [categoryIds]다. */
     val serverId: Long? = null,
+    /** 서버의 분류 번호 */
+    val categoryIds: List<Long> = emptyList(),
+    /** 서버가 이 메뉴에 저장한 옵션 그룹. 추가금은 메뉴마다 다를 수 있다. */
+    val ownOptionGroups: List<OptionGroup> = emptyList(),
 ) {
     /** 목록에서 메뉴를 가리키는 값 */
     val id: String get() = serverId?.toString() ?: name

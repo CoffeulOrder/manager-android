@@ -137,6 +137,16 @@ fun ManagerScreen(
             tab = ManagerTab.SALES
         }
     }
+    // 서버가 2차 비밀번호 증명(10분)을 받아주지 않으면 다시 묻고, 맞히면 이어서 불러온다.
+    LaunchedEffect(salesLoad, tab) {
+        if (salesLoad == SalesLoad.PinRequired && tab == ManagerTab.SALES) {
+            pinViewModel.lock()
+            pinViewModel.request()
+        }
+    }
+    LaunchedEffect(pin.unlocked) {
+        if (pin.unlocked && salesLoad == SalesLoad.PinRequired) salesViewModel.retry()
+    }
     LaunchedEffect(tab) {
         // 앱이 다시 만들어져 잠긴 채 매출 탭이 복원되면 주문 탭으로 보낸다.
         if (tab == ManagerTab.SALES && !pinViewModel.uiState.value.unlocked) tab = ManagerTab.ORDERS
@@ -159,6 +169,9 @@ fun ManagerScreen(
                 when (notice) {
                     PinNotice.CREATED -> R.string.snackbar_pin_created
                     PinNotice.CHANGED -> R.string.snackbar_pin_changed
+                    PinNotice.NEEDS_OWNER_TO_SET -> R.string.snackbar_pin_needs_owner
+                    PinNotice.ONLY_OWNER_CAN_CHANGE -> R.string.snackbar_pin_owner_only
+                    PinNotice.UNAVAILABLE -> R.string.snackbar_pin_unavailable
                 },
             ),
         )
@@ -250,7 +263,7 @@ fun ManagerScreen(
             snacks.dismiss(SOUND_OFF_KEY)
         }
     }
-    LaunchedEffect(state.undo?.orderNo, state.undo?.movedAt) {
+    LaunchedEffect(state.undo?.orderNo, state.undo?.movedAt, state.undo?.kind) {
         val cleared = snacks.dismiss(UNDO_KEY)
         snacks = if (state.undo != null) cleared.push(Snack(UNDO_KEY, SnackKind.UNDO)) else cleared
     }
@@ -259,6 +272,16 @@ fun ManagerScreen(
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
             when (event) {
+                OrderEvent.MenuPinRequired -> {
+                    // 증명(10분)이 끝났다. 입력하던 것은 편집 창에 그대로 있다.
+                    pinViewModel.lock()
+                    pinViewModel.request()
+                    showSnack(resources.getString(R.string.snackbar_menu_pin_again))
+                }
+                is OrderEvent.MenuChangeFailed -> showSnack(
+                    event.serverMessage ?: resources.getString(R.string.snackbar_menu_change_failed),
+                    critical = true,
+                )
                 is OrderEvent.MenuDeleted -> {
                     snackSeq += 1
                     snacks = snacks.push(
@@ -366,6 +389,8 @@ fun ManagerScreen(
     val menuEditUnavailable = stringResource(R.string.snackbar_menu_edit_unavailable)
     val menuLoad = viewModel.menuLoad?.collectAsStateWithLifecycle()?.value
     LaunchedEffect(tab) { if (tab == ManagerTab.MENU) viewModel.onMenuOpened() }
+    val menuEditable = viewModel.menuEditable?.collectAsStateWithLifecycle()?.value ?: false
+    val menuCategories = viewModel.menuCategories?.collectAsStateWithLifecycle()?.value.orEmpty()
     val menuLockedMessage = stringResource(R.string.menu_locked_while_open)
     val noCameraMessage = stringResource(R.string.photo_no_camera)
 
@@ -465,11 +490,11 @@ fun ManagerScreen(
                         onRetryPickupHold = {
                             if (state.offline) showOfflineBlocked(forOrders = false) else settingsViewModel.loadPickupHold()
                         },
-                        onSavePickupHold = { minutes, days, onSaved ->
+                        onSavePickupHold = { minutes, days, holiday, onSaved ->
                             if (state.offline) {
                                 showOfflineBlocked(forOrders = false)
                             } else {
-                                settingsViewModel.savePickupHold(minutes, days, onSaved)
+                                settingsViewModel.savePickupHold(minutes, days, holiday, onSaved)
                             }
                         },
                     )
@@ -485,6 +510,7 @@ fun ManagerScreen(
                                 load = salesLoad,
                                 onLoad = salesViewModel::load,
                                 onRetry = salesViewModel::retry,
+                                liveToday = !ServerConfig.USE_SERVER,
                                 bottomInset = persistentSnackHeight,
                             )
                         } else if (tab == ManagerTab.MENU) {
@@ -494,6 +520,8 @@ fun ManagerScreen(
                                         load = load,
                                         onRetry = viewModel::onMenuOpened,
                                         onEditUnavailable = { showSnack(menuEditUnavailable, critical = true) },
+                                        editable = menuEditable,
+                                        categories = menuCategories,
                                     )
                                 },
                                 bottomInset = persistentSnackHeight,
@@ -509,11 +537,15 @@ fun ManagerScreen(
                                     onSoldOutChange = viewModel::onSoldOutChange,
                                     onOptionSoldOutChange = viewModel::onOptionSoldOutChange,
                                     onOptionMenuSoldOutChange = viewModel::onOptionMenuSoldOutChange,
-                                    onSaveMenu = viewModel::onSaveMenu,
+                                    onSaveMenu = viewModel::saveMenu,
                                     onDeleteMenu = viewModel::onDeleteMenu,
-                                    onAddOptionGroup = viewModel::onAddOptionGroup,
+                                    onAddOptionGroup = viewModel::addOptionGroup,
                                     onNotice = { showSnack(menuNoticeMessage(resources, it)) },
-                                    onUploadPhoto = photoStore::upload,
+                                    onUploadPhoto = if (menuLoad == null) {
+                                        photoStore::upload
+                                    } else {
+                                        viewModel::uploadMenuPhoto
+                                    },
                                     onNoCamera = { showSnack(noCameraMessage, critical = true) },
                                     onEditorOpenChange = { menuEditing = it },
                                 ),
@@ -641,7 +673,10 @@ fun ManagerScreen(
                                     SnackKind.UNDO -> state.undo?.let { undo ->
                                         OrmoSnackbar(
                                             message = stringResource(
-                                                R.string.snackbar_cooked,
+                                                when (undo.kind) {
+                                                    UndoKind.ACCEPTED -> R.string.snackbar_accepted_undo
+                                                    UndoKind.COOKED -> R.string.snackbar_cooked
+                                                },
                                                 undo.pickupNo,
                                                 undo.secondsLeft,
                                             ),
@@ -649,7 +684,7 @@ fun ManagerScreen(
                                             // 밀어서 닫아도 10초 뒤 확정은 그대로 진행된다.
                                             onDismiss = dismiss,
                                             actionText = stringResource(R.string.snackbar_undo),
-                                            onAction = viewModel::onUndoCooked,
+                                            onAction = viewModel::onUndo,
                                         )
                                     }
                                     SnackKind.INFO, SnackKind.ACTION -> OrmoSnackbar(
@@ -707,6 +742,8 @@ fun ManagerScreen(
         PinDialog(
             prompt = prompt,
             now = now,
+            busy = pin.busy,
+            unavailable = pin.unavailable,
             onSubmit = pinViewModel::submit,
             onClose = {
                 wantsSales = false
@@ -741,6 +778,7 @@ fun ManagerScreen(
             order = dialog.order,
             // 서버 메뉴를 받지 못했으면 품절을 바꿀 수 없다.
             offerSoldOut = menuLoad == null || menuLoad == MenuLoad.LOADED,
+            soldOutTodayOnly = menuLoad == null || viewModel.menuEditable?.value == true,
             onConfirm = viewModel::onRejectConfirm,
             onDismiss = viewModel::onDialogDismiss,
         )
@@ -828,4 +866,5 @@ private fun menuNoticeMessage(resources: Resources, notice: MenuNotice): String 
         resources.getString(R.string.snackbar_menu_linked, notice.menuName, notice.count)
     }
     is MenuNotice.OptionAdded -> resources.getString(R.string.snackbar_option_added, notice.name)
+    is MenuNotice.OptionKept -> resources.getString(R.string.snackbar_option_kept, notice.name)
 }

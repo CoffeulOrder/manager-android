@@ -107,6 +107,9 @@ fun PasswordChangeScreen(
                     if (state.error == PasswordChangeError.WRONG_CURRENT) {
                         FieldError(stringResource(R.string.password_wrong_current))
                     }
+                    if (state.error == PasswordChangeError.LOCKED) {
+                        FieldError(stringResource(R.string.password_locked))
+                    }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     AuthField(
@@ -122,6 +125,9 @@ fun PasswordChangeScreen(
                         onImeAction = { focusManager.moveFocus(FocusDirection.Down) },
                     )
                     PasswordRules(password)
+                    if (state.error == PasswordChangeError.SAME_AS_CURRENT) {
+                        FieldError(stringResource(R.string.password_same_as_current))
+                    }
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     AuthField(

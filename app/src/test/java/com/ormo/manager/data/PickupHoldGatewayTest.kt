@@ -7,6 +7,7 @@ import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,6 +46,32 @@ class PickupHoldGatewayTest {
     }
 
     @Test
+    fun holidayIsReadAndSentOnlyWhenGiven() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val gateway = PickupHoldGateway(ApiClient(server.url("/")), storeId = { 12L })
+            val holiday = PickupHoldDay(HOLIDAY_DAY_OF_WEEK, "10:00", "16:00", "15:00", false)
+            server.enqueue(success(minutes = 20, max = "null", days = "[]", extra = ""","holidaySupported":true,"holiday":null"""))
+            val unset = gateway.load().getOrThrow()
+            assertTrue(unset.holidaySupported)
+            assertNull(unset.holiday)
+            server.takeRequest()
+
+            val saved = ""","holidaySupported":true,
+                "holiday":{"openTime":"10:00","closeTime":"16:00","lastOrderTime":"15:00","closed":false}"""
+            server.enqueue(success(minutes = 15, max = "15", days = "[]", extra = saved))
+            assertEquals(holiday, gateway.save(15, emptyList(), holiday).getOrThrow().holiday)
+            val sent = JsonParser.parseString(server.takeRequest().body.readUtf8()).asJsonObject
+            assertEquals("15:00", sent.getAsJsonObject("holiday").get("lastOrderTime").asString)
+            assertFalse(sent.getAsJsonObject("holiday").has("dayOfWeek"))
+
+            server.enqueue(success(minutes = 15, max = "15", days = "[]"))
+            assertFalse(gateway.save(15, emptyList()).getOrThrow().holidaySupported)
+            assertFalse(JsonParser.parseString(server.takeRequest().body.readUtf8()).asJsonObject.has("holiday"))
+        }
+    }
+
+    @Test
     fun deniedUpdateKeepsTheServerError() = runBlocking {
         MockWebServer().use { server ->
             server.start()
@@ -55,6 +82,6 @@ class PickupHoldGatewayTest {
         }
     }
 
-    private fun success(minutes: Int, max: String, days: String): MockResponse =
-        MockResponse().setBody("""{"code":"SUCCESS","data":{"holdMinutes":$minutes,"minHoldMinutes":5,"maxHoldMinutes":$max,"days":$days}}""")
+    private fun success(minutes: Int, max: String, days: String, extra: String = ""): MockResponse =
+        MockResponse().setBody("""{"code":"SUCCESS","data":{"holdMinutes":$minutes,"minHoldMinutes":5,"maxHoldMinutes":$max,"days":$days$extra}}""")
 }

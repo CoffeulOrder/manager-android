@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import com.ormo.manager.data.ActionResult
 import com.ormo.manager.data.InMemoryMenuRepository
 import com.ormo.manager.data.InMemoryOrderRepository
+import com.ormo.manager.data.MenuEdit
 import com.ormo.manager.data.MenuGateway
 import com.ormo.manager.data.MenuLoad
 import com.ormo.manager.data.OrderAction
@@ -12,6 +13,7 @@ import com.ormo.manager.data.RefundBlock
 import com.ormo.manager.data.RefundCheck
 import com.ormo.manager.data.RefundRequest
 import com.ormo.manager.data.RefundResult
+import com.ormo.manager.data.RemoteStore
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.data.TransitionResult
@@ -21,6 +23,7 @@ import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.MenuOption
 import com.ormo.manager.domain.NO_SHOW_MILLIS
 import com.ormo.manager.domain.OptionGroup
+import com.ormo.manager.domain.ServerCategory
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderLine
 import com.ormo.manager.domain.OrderStatus
@@ -131,23 +134,94 @@ class OrderViewModelTest {
         var fetches = 0
         var failure: Throwable? = null
 
+        /** 서버가 중지의 시각 · 사유를 관리하는지(B14) */
+        var tracksPause = false
+        var pauseUntil: Long? = null
+        var pauseReason: PauseReason? = null
+        val pauseRequests = mutableListOf<Pair<Int?, PauseReason?>>()
+
         /** 있으면 답을 미룬다. */
         var gate: CompletableDeferred<Unit>? = null
 
-        override suspend fun fetchStatus(): Result<RemoteStoreStatus> {
+        private fun current() = if (tracksPause && remote == RemoteStoreStatus.PAUSED) {
+            RemoteStore(remote, pauseUntil, pauseReason, tracksPause = true)
+        } else {
+            RemoteStore(remote, tracksPause = tracksPause)
+        }
+
+        override suspend fun fetchStatus(): Result<RemoteStore> {
             fetches += 1
-            val answer = failure?.let { Result.failure(it) } ?: Result.success(remote)
+            val answer = failure?.let { Result.failure(it) } ?: Result.success(current())
             gate?.await()
             return answer
         }
 
-        override suspend fun changeStatus(to: RemoteStoreStatus): Result<Unit> {
+        override suspend fun changeStatus(
+            to: RemoteStoreStatus,
+            pauseMinutes: Int?,
+            pauseReason: PauseReason?,
+        ): Result<RemoteStore> {
             changes += to
+            if (to == RemoteStoreStatus.PAUSED) pauseRequests += pauseMinutes to pauseReason
             gate?.await()
             failure?.let { return Result.failure(it) }
             remote = to
-            return Result.success(Unit)
+            this.pauseReason = pauseReason
+            return Result.success(current())
         }
+    }
+
+    @Test
+    fun serverPause_isSent_andRestoredFromTheServer() = runTest {
+        val server = RecordingStore().apply { tracksPause = true }
+        val vm = serverViewModel(server)
+        server.pauseUntil = START + 20 * 60_000L
+
+        vm.onPauseClick()
+        vm.onPauseConfirm(20, PauseReason.PREPARING)
+
+        assertEquals(listOf<Pair<Int?, PauseReason?>>(20 to PauseReason.PREPARING), server.pauseRequests)
+        val paused = StoreStatus.Paused(START + 20 * 60_000L, PauseReason.PREPARING)
+        assertEquals(paused, vm.uiState.value.storeStatus)
+
+        // 앱을 다시 켜도 시각과 사유가 남는다.
+        val restarted = serverViewModel(server)
+        restarted.reload()
+        assertEquals(paused, restarted.uiState.value.storeStatus)
+    }
+
+    @Test
+    fun serverPause_extendedElsewhere_isNotReopened() = runTest {
+        val server = RecordingStore().apply { tracksPause = true }
+        val vm = serverViewModel(server)
+        server.pauseUntil = START + 10 * 60_000L
+        vm.onPauseClick()
+        vm.onPauseConfirm(10, PauseReason.BUSY)
+        server.pauseUntil = START + 40 * 60_000L
+        now = START + 10 * 60_000L
+
+        vm.onTick()
+
+        assertEquals(listOf(RemoteStoreStatus.PAUSED), server.changes)
+        assertEquals(StoreStatus.Paused(START + 40 * 60_000L, PauseReason.BUSY), vm.uiState.value.storeStatus)
+    }
+
+    @Test
+    fun serverPause_endedByTheServer_isAnnouncedWithoutAnotherRequest() = runTest {
+        val server = RecordingStore().apply { tracksPause = true }
+        val vm = serverViewModel(server)
+        val events = collectEvents(vm)
+        server.pauseUntil = START + 10 * 60_000L
+        vm.onPauseClick()
+        vm.onPauseConfirm(10, PauseReason.BUSY)
+        server.remote = RemoteStoreStatus.OPEN
+        now = START + 10 * 60_000L
+
+        vm.onTick()
+
+        assertEquals(StoreStatus.Open, vm.uiState.value.storeStatus)
+        assertEquals(listOf(RemoteStoreStatus.PAUSED), server.changes)
+        assertEquals(listOf<OrderEvent>(OrderEvent.StoreResumed(automatic = true)), events)
     }
 
     private fun serverViewModel(server: RecordingStore, vararg orders: Order) = OrderViewModel(
@@ -610,6 +684,7 @@ class OrderViewModelTest {
         vm.reload()
         orders.answers += ActionResult.RejectedByStore
         vm.onAccept("a")
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
 
         assertEquals(OrderStatus.REJECTED, vm.status("a"))
         assertEquals(listOf<OrderEvent>(OrderEvent.RejectedElsewhere(PICKUP_NO)), events)
@@ -640,7 +715,7 @@ class OrderViewModelTest {
         vm.reload()
 
         vm.onCooked("a")
-        vm.onUndoCooked()
+        vm.onUndo()
         advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
         assertTrue("되돌리면 보내지 않는다", orders.sent.isEmpty())
 
@@ -707,6 +782,7 @@ class OrderViewModelTest {
         orders.answers += ActionResult.CanceledByCustomer
 
         vm.onAccept("a")
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
 
         assertTrue(vm.uiState.value.dialog is OrderDialog.CustomerCanceled)
         assertTrue("창이 있으므로 알림은 띄우지 않는다", events.isEmpty())
@@ -844,6 +920,7 @@ class OrderViewModelTest {
         orders.answers += ActionResult.AutoCanceled
 
         vm.onAccept("a")
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
 
         assertTrue(vm.uiState.value.dialog is OrderDialog.Expired)
         assertTrue(events.isEmpty())
@@ -861,13 +938,33 @@ class OrderViewModelTest {
         )
         override val optionGroups = MutableStateFlow(emptyList<OptionGroup>())
         override val state = MutableStateFlow(MenuLoad.LOADED)
+        override val editable = MutableStateFlow(false)
+        override val categories = MutableStateFlow(emptyList<ServerCategory>())
+        var answer: MenuEdit = MenuEdit.Done
 
         override suspend fun load(): Boolean {
             loads += 1
             return true
         }
 
-        override suspend fun setMenuSoldOut(menuId: String, soldOut: Boolean) = record("menu $menuId $soldOut")
+        override suspend fun setMenuSoldOut(menuId: String, soldOut: Boolean, todayOnly: Boolean) =
+            record("menu $menuId $soldOut" + if (todayOnly) " today" else "")
+
+        override suspend fun saveMenu(menuId: String?, item: MenuItem) = edit("save $menuId ${item.name}")
+
+        override suspend fun deleteMenu(menuId: String) = edit("delete $menuId")
+
+        override suspend fun restoreMenu(menuId: String) = edit("restore $menuId")
+
+        override suspend fun addOptionGroup(group: OptionGroup, menuIds: List<String>) =
+            edit("group ${group.name} $menuIds")
+
+        override suspend fun uploadPhoto(jpeg: ByteArray) = Result.success("photo")
+
+        private fun edit(line: String): MenuEdit {
+            sent += line
+            return answer
+        }
 
         override suspend fun setOptionSoldOut(optionId: String, menuName: String?, soldOut: Boolean) =
             record("option $optionId $menuName $soldOut")
@@ -940,6 +1037,68 @@ class OrderViewModelTest {
         assertEquals(listOf("menu 7 true"), menu.sent)
     }
 
+    @Test
+    fun serverReject_soldOutIsForToday_whenTheServerSupportsIt() = runTest {
+        val menu = RecordingMenu().apply { editable.value = true }
+        val vm = menuServerViewModel(RemoteOrders(listOf(order("a"))), menu)
+        vm.reload()
+
+        vm.onRejectClick("a")
+        vm.onRejectConfirm(RejectReason.OUT_OF_STOCK, listOf("아메리카노"))
+
+        assertEquals(listOf("menu 7 true today"), menu.sent)
+    }
+
+    @Test
+    fun serverMenuEdit_isSentOnlyWhenClosed_andReportsWhy() = runTest {
+        val menu = RecordingMenu().apply { editable.value = true }
+        val vm = menuServerViewModel(RemoteOrders(), menu)
+        val events = collectEvents(vm)
+        vm.reload()
+        val edited = MenuItem("아메리카노", 4_200, MenuCategory.COFFEE)
+
+        assertEquals("영업 중에는 보내지 않는다", false, vm.saveMenu("아메리카노", edited))
+        assertTrue(menu.sent.isEmpty())
+
+        vm.closeStore()
+        val before = events.size
+        assertTrue(vm.saveMenu("아메리카노", edited))
+        menu.answer = MenuEdit.PinRequired
+        assertEquals(false, vm.saveMenu(null, edited.copy(name = "모카")))
+        menu.answer = MenuEdit.Rejected("같은 이름의 메뉴가 있어요.")
+        assertEquals(false, vm.saveMenu("아메리카노", edited))
+        vm.onDeleteMenu("아메리카노")
+
+        assertEquals(
+            listOf("save 7 아메리카노", "save null 모카", "save 7 아메리카노", "delete 7"),
+            menu.sent,
+        )
+        assertEquals(
+            listOf(
+                OrderEvent.MenuPinRequired,
+                OrderEvent.MenuChangeFailed("같은 이름의 메뉴가 있어요."),
+                OrderEvent.MenuChangeFailed("같은 이름의 메뉴가 있어요."),
+            ),
+            events.drop(before),
+        )
+    }
+
+    @Test
+    fun serverMenuDelete_canBeUndone() = runTest {
+        val menu = RecordingMenu().apply { editable.value = true }
+        val vm = menuServerViewModel(RemoteOrders(), menu)
+        val events = collectEvents(vm)
+        vm.reload()
+        vm.closeStore()
+        val before = events.size
+
+        vm.onDeleteMenu("아메리카노")
+        val deleted = events.drop(before).single() as OrderEvent.MenuDeleted
+        vm.onRestoreMenu(deleted.removed)
+
+        assertEquals(listOf("delete 7", "restore 7"), menu.sent)
+    }
+
     private fun unpriced(no: String) = order(no, total = 0)
 
     @Test
@@ -1005,7 +1164,7 @@ class OrderViewModelTest {
     // ---- 접수 대기 ----
 
     @Test
-    fun accept_movesToPreparing_andDoubleTapEmitsOnce() = runTest {
+    fun accept_movesToPreparingAtOnce_andCanBeUndoneForTenSeconds() = runTest {
         val vm = viewModel(order("A"))
         val events = collectEvents(vm)
 
@@ -1013,8 +1172,75 @@ class OrderViewModelTest {
         vm.onAccept("A")
 
         assertEquals(listOf("A"), vm.uiState.value.preparing.map { it.orderNo })
-        assertEquals(listOf<OrderEvent>(OrderEvent.Accepted(PICKUP_NO)), events)
+        assertEquals(UndoKind.ACCEPTED, vm.uiState.value.undo?.kind)
+        assertEquals(OrderViewModel.UNDO_SECONDS, vm.uiState.value.undo?.secondsLeft)
+
+        vm.onUndo()
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+        assertEquals(listOf("A"), vm.uiState.value.pending.map { it.orderNo })
+
+        vm.onAccept("A")
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+        assertEquals(listOf("A"), vm.uiState.value.preparing.map { it.orderNo })
+        assertNull(vm.uiState.value.undo)
+        assertTrue("되돌리기 알림이 수락을 이미 알렸다", events.isEmpty())
         assertEquals("수락은 결제 취소를 호출하지 않는다", 0, gateway.calls.size)
+    }
+
+    @Test
+    fun serverAccept_isSentOnlyAfterTheUndoTime() = runTest {
+        val orders = RemoteOrders(listOf(order("a"), order("b")))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onAccept("a")
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L - 1)
+        assertTrue(orders.sent.isEmpty())
+        vm.onUndo()
+        advanceTimeBy(2)
+        assertTrue("되돌리면 보내지 않는다", orders.sent.isEmpty())
+
+        vm.onAccept("a")
+        vm.onAccept("b")
+        assertEquals("다른 카드를 처리하면 앞 건은 바로 보낸다", listOf("a Accept"), orders.sent)
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+        assertEquals(listOf("a Accept", "b Accept"), orders.sent)
+        assertEquals(2, vm.uiState.value.preparing.size)
+    }
+
+    @Test
+    fun serverAccept_isDroppedWhenTheCustomerCancelsOrTheConnectionDrops() = runTest {
+        val orders = RemoteOrders(listOf(order("a"), order("b")))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onAccept("a")
+        orders.server = listOf(order("a", status = OrderStatus.CUSTOMER_CANCELED), order("b"))
+        now += OrderViewModel.BOARD_POLL_MILLIS
+        vm.onTick()
+        assertNull(vm.uiState.value.undo)
+
+        vm.onAccept("b")
+        vm.onConnectionChange(false)
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+
+        assertTrue(orders.sent.isEmpty())
+        assertEquals(OrderStatus.REQUESTED, vm.status("b"))
+    }
+
+    @Test
+    fun cookedRightAfterAccept_sendsTheAcceptFirst() = runTest {
+        val orders = RemoteOrders(listOf(order("a")))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onAccept("a")
+        vm.onCooked("a")
+        assertEquals(listOf("a Accept"), orders.sent)
+        assertEquals(1, vm.uiState.value.ready.size)
+
+        advanceTimeBy(OrderViewModel.UNDO_SECONDS * 1_000L + 1)
+        assertEquals(listOf("a Accept", "a Ready"), orders.sent)
     }
 
     @Test
@@ -1106,7 +1332,7 @@ class OrderViewModelTest {
         runCurrent()
         assertEquals(7, vm.uiState.value.undo?.secondsLeft)
 
-        vm.onUndoCooked()
+        vm.onUndo()
         advanceTimeBy(20_000)
         runCurrent()
         assertEquals(OrderStatus.ACCEPTED, vm.status("A"))
@@ -1123,7 +1349,7 @@ class OrderViewModelTest {
 
         assertNull(vm.uiState.value.undo)
         assertEquals(OrderStatus.READY, vm.status("A"))
-        vm.onUndoCooked()
+        vm.onUndo()
         assertEquals("확정 뒤에는 되돌릴 수 없다", OrderStatus.READY, vm.status("A"))
     }
 
@@ -1134,7 +1360,7 @@ class OrderViewModelTest {
         vm.onCooked("B")
 
         assertEquals("B", vm.uiState.value.undo?.orderNo)
-        vm.onUndoCooked()
+        vm.onUndo()
         assertEquals(OrderStatus.READY, vm.status("A"))
         assertEquals(OrderStatus.ACCEPTED, vm.status("B"))
     }
@@ -1411,10 +1637,10 @@ class OrderViewModelTest {
         val menus = menuRepository("아메리카노")
         val vm = menuViewModel(menus)
 
-        assertEquals(false, vm.onSaveMenu(null, item("라떼")))
+        assertEquals(false, vm.saveMenu(null, item("라떼")))
         vm.onDeleteMenu("아메리카노")
         val group = OptionGroup("우유", required = true, options = listOf(MenuOption("오트", 500)))
-        assertEquals(false, vm.onAddOptionGroup(group, emptySet()))
+        assertEquals(false, vm.addOptionGroup(group, emptySet()))
 
         assertEquals(listOf("아메리카노"), vm.menus.value.map { it.name })
         assertTrue(vm.optionGroups.value.isEmpty())
@@ -1427,11 +1653,11 @@ class OrderViewModelTest {
         vm.onSoldOutChange("카페라떼", true)
         vm.closeStore()
 
-        assertEquals(false, vm.onSaveMenu(null, item(" ")))
-        assertEquals(false, vm.onSaveMenu(null, item("모카", price = 0)))
-        assertEquals(false, vm.onSaveMenu("카페라떼", item("아메리카노")))
-        assertTrue(vm.onSaveMenu("카페라떼", item("오트라떼", 5_000)))
-        assertTrue(vm.onSaveMenu(null, item("모카")))
+        assertEquals(false, vm.saveMenu(null, item(" ")))
+        assertEquals(false, vm.saveMenu(null, item("모카", price = 0)))
+        assertEquals(false, vm.saveMenu("카페라떼", item("아메리카노")))
+        assertTrue(vm.saveMenu("카페라떼", item("오트라떼", 5_000)))
+        assertTrue(vm.saveMenu(null, item("모카")))
 
         assertEquals(listOf("아메리카노", "오트라떼", "모카"), vm.menus.value.map { it.name })
         assertEquals(setOf("오트라떼"), menus.soldOutNames())
@@ -1460,7 +1686,7 @@ class OrderViewModelTest {
         val menus = menuRepository("아메리카노", "바닐라라떼")
         val vm = menuViewModel(menus)
         vm.closeStore()
-        vm.onSaveMenu("바닐라라떼", item("바닐라라떼").copy(hidden = true))
+        vm.saveMenu("바닐라라떼", item("바닐라라떼").copy(hidden = true))
         vm.onOpenStore()
 
         vm.addTestOrder()
@@ -1478,12 +1704,12 @@ class OrderViewModelTest {
             options = listOf(MenuOption("일반 우유", 0), MenuOption("오트 우유", 500)),
         )
 
-        assertTrue(vm.onAddOptionGroup(milk, setOf("카페라떼")))
-        assertEquals(false, vm.onAddOptionGroup(milk, emptySet()))
+        assertTrue(vm.addOptionGroup(milk, setOf("카페라떼")))
+        assertEquals(false, vm.addOptionGroup(milk, emptySet()))
         assertEquals(
             "다른 그룹의 항목 이름도 겹치면 안 된다",
             false,
-            vm.onAddOptionGroup(milk.copy(name = "두유", options = listOf(MenuOption("오트 우유", 0))), emptySet()),
+            vm.addOptionGroup(milk.copy(name = "두유", options = listOf(MenuOption("오트 우유", 0))), emptySet()),
         )
 
         assertEquals(listOf(emptyList(), listOf("우유")), vm.menus.value.map { it.optionGroups })

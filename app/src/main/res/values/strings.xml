@@ -40,6 +40,7 @@
     <string name="settings_pickup_hold">영업시간 및 픽업 보관 시간</string>
     <string name="settings_hold_minutes">%1$d분</string>
     <string name="settings_hold_minutes_label">보관 시간(분)</string>
+    <string name="settings_hold_holiday_note">공휴일 시간은 저장만 해요. 보관 시간과 자동 정리에는 반영되지 않아요.</string>
     <string name="settings_hold_loading">불러오는 중</string>
     <string name="settings_hold_retry">다시 불러오기</string>
     <string name="settings_hold_saving">저장 중</string>
@@ -169,6 +170,12 @@
     <string name="option_subtitle">+%1$s · 메뉴 %2$d개</string>
     <!-- 서버 메뉴: 가격 · 필수 여부를 모른다. -->
     <string name="option_subtitle_no_price">메뉴 %1$d개</string>
+    <string name="option_subtitle_price_varies">금액이 메뉴마다 달라요 · 메뉴 %1$d개</string>
+    <string name="option_detail_summary_price_varies">%1$s · %2$s · 금액이 메뉴마다 달라요 · 메뉴 %3$d개</string>
+    <string name="category_none">분류 없음</string>
+    <string name="snackbar_menu_pin_again">2차 비밀번호를 확인한 뒤 다시 눌러 주세요</string>
+    <string name="snackbar_menu_change_failed">메뉴를 바꾸지 못했어요</string>
+    <string name="snackbar_option_kept">%1$s 옵션은 메뉴에 연결해 저장하면 남아요</string>
     <string name="option_detail_summary_no_price">%1$s · 메뉴 %2$d개</string>
     <string name="menu_failed_title">메뉴를 불러오지 못했어요</string>
     <string name="snackbar_sold_out_failed">품절을 바꾸지 못했어요</string>
@@ -180,8 +187,12 @@
     <string name="pin_create_title">2차 비밀번호를 정해 주세요</string>
     <string name="pin_confirm_title">한 번 더 입력해 주세요</string>
     <string name="pin_mismatch">비밀번호가 일치하지 않아요</string>
+    <string name="pin_unavailable">확인하지 못했어요. 잠시 후 다시 시도해 주세요</string>
     <string name="pin_locked">%1$d초 후 다시 입력할 수 있어요</string>
     <string name="pin_delete">지우기</string>
+    <string name="snackbar_pin_needs_owner">아직 2차 비밀번호가 없어요. 사장님 계정에서 먼저 정해 주세요</string>
+    <string name="snackbar_pin_owner_only">2차 비밀번호는 사장님 계정에서만 바꿀 수 있어요</string>
+    <string name="snackbar_pin_unavailable">2차 비밀번호를 확인하지 못했어요. 잠시 후 다시 시도해 주세요</string>
     <string name="snackbar_pin_created">2차 비밀번호를 정했어요</string>
 
     <string name="pin_new_title">새 2차 비밀번호를 입력해 주세요</string>
@@ -303,6 +314,7 @@
     <string name="login_locked_button">%1$d초 후 다시 시도할 수 있어요</string>
     <string name="login_rejected">아이디나 비밀번호를 다시 확인해 주세요</string>
     <string name="login_locked">비밀번호 입력 횟수를 초과했어요</string>
+    <string name="login_unusable">이용할 수 없는 계정이에요</string>
     <string name="login_unavailable">로그인하지 못했어요. 잠시 후 다시 시도해 주세요</string>
     <string name="login_help">계정을 잊었다면 ORMO 운영팀에 문의해 주세요</string>
     <string name="password_title">처음 오셨네요\n비밀번호를 바꿔 주세요</string>
@@ -313,6 +325,9 @@
     <string name="password_mismatch">비밀번호가 서로 달라요</string>
     <string name="password_failed">비밀번호를 바꾸지 못했어요. 잠시 후 다시 시도해 주세요</string>
     <string name="password_start">시작하기</string>
+    <string name="password_same_as_current">지금 쓰는 비밀번호와 다른 비밀번호로 바꿔 주세요</string>
+    <string name="password_locked">현재 비밀번호를 여러 번 틀렸어요. 잠시 후 다시 시도해 주세요</string>
+    <string name="login_password_changed">비밀번호를 바꿨어요. 새 비밀번호로 다시 로그인해 주세요</string>
     <!-- 설정에서 비밀번호 바꾸기 -->
     <string name="password_current">현재 비밀번호</string>
     <string name="password_wrong_current">현재 비밀번호를 다시 확인해 주세요</string>
@@ -406,6 +421,7 @@
     <string name="preview_amount_unknown">금액</string>
     <string name="dialog_reject_label">거절 사유</string>
     <string name="dialog_reject_confirm">거절하기</string>
+    <string name="sold_out_until_released">%1$s를 품절로 바꾸기</string>
     <string name="sold_out_today">%1$s를 오늘만 품절로 바꾸기</string>
     <string name="preview_title">매장에서 주문을 받지 못했어요</string>
     <string name="preview_out_of_stock">주문한 메뉴를 지금 만들 수 없어요. 결제한 %1$s은 환불해 드려요</string>
@@ -448,6 +464,7 @@
     <string name="snackbar_accepted">%1$d번 주문을 수락했어요</string>
     <string name="snackbar_rejected">%1$d번 주문을 거절했어요</string>
     <string name="snackbar_cooked">%1$d번을 픽업 대기로 옮겼어요 · %2$d초</string>
+    <string name="snackbar_accepted_undo">%1$d번 주문을 수락했어요 · %2$d초</string>
     <string name="snackbar_undo">되돌리기</string>
     <string name="snackbar_picked_up">%1$d번 주문을 픽업 완료했어요</string>
     <string name="snackbar_no_show">%1$d번 주문을 미수령으로 정리했어요</string>

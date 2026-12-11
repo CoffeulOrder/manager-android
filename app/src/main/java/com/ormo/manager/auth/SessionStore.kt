@@ -7,6 +7,8 @@ data class StaffSession(
     val staffName: String,
     val storeId: Long,
     val storeName: String,
+    /** `OWNER` · `STAFF`. 예전에 저장한 로그인에는 없다. */
+    val role: String? = null,
 )
 
 /** 앱을 껐다 켜도 로그인이 유지되도록 [StaffSession]을 보관한다. */

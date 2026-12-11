@@ -41,13 +41,14 @@ class ServerAppStatusTest {
         message: String? = null,
         endsAt: String? = null,
         updateRequired: Boolean = false,
+        url: String? = null,
     ) {
         fun json(value: String?) = if (value == null) "null" else "\"$value\""
         server.enqueue(
             MockResponse().setBody(
                 """{"code":"SUCCESS","data":{
                    "maintenance":{"active":$active,"message":${json(message)},"endsAt":${json(endsAt)}},
-                   "version":{"minimum":"1.0","updateRequired":$updateRequired},
+                   "version":{"minimum":"1.0","updateRequired":$updateRequired,"url":${json(url)}},
                    "serverTime":"2026-11-30T15:00:00.123+09:00"}}""",
             ),
         )
@@ -56,6 +57,17 @@ class ServerAppStatusTest {
     private fun check() = runBlocking { appStatus.check() }
 
     private val status get() = source.status.value
+
+    @Test
+    fun requiredUpdate_takesTheDownloadAddress_onlyOverHttps() {
+        answer(updateRequired = true, url = "https://example.com/app")
+        check()
+        assertEquals(AppUpdate(required = true, url = "https://example.com/app"), status.update)
+
+        answer(updateRequired = true, url = "http://example.com/app")
+        check()
+        assertEquals(AppUpdate(required = true), status.update)
+    }
 
     @Test
     fun asksForTheStaffAppWithoutAToken() {

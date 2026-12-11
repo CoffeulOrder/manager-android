@@ -12,7 +12,7 @@ private data class AppStatusResponse(
 ) {
     data class MaintenanceDto(val active: Boolean?, val message: String?, val endsAt: OffsetDateTime?)
 
-    data class VersionDto(val updateRequired: Boolean?)
+    data class VersionDto(val updateRequired: Boolean?, val url: String?)
 }
 
 private const val CHECK_MILLIS = 60_000L
@@ -26,7 +26,7 @@ private const val CHECK_WHILE_MAINTENANCE_MILLIS = 30_000L
  * 서버는 점검 중에도 다른 API를 막지 않으므로 호출을 멈추는 것은 앱이 한다. 묻지 못했으면(서버가 내려감 ·
  * 이 API가 없는 옛 서버) 알던 상태를 바꾸지 않는다.
  *
- * 받는 곳 주소와 선택 업데이트는 서버에 없다.
+ * 선택 업데이트는 서버에 없다.
  *
  * @param version 지금 설치된 앱 버전(예: "1.0")
  */
@@ -62,7 +62,9 @@ class ServerAppStatus(
                 } else {
                     null
                 },
-                update = if (data.version?.updateRequired == true) AppUpdate(required = true) else null,
+                update = data.version?.takeIf { it.updateRequired == true }?.let {
+                    AppUpdate(required = true, url = it.url?.takeIf { url -> url.startsWith("https://") })
+                },
             )
         }
         return true

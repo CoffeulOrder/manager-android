@@ -8,6 +8,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.ormo.manager.OrmoApplication
 import com.ormo.manager.data.ActionResult
 import com.ormo.manager.data.InMemoryMenuRepository
+import com.ormo.manager.data.MenuEdit
 import com.ormo.manager.data.MenuGateway
 import com.ormo.manager.data.MenuLoad
 import com.ormo.manager.data.InMemoryOrderRepository
@@ -21,12 +22,15 @@ import com.ormo.manager.data.RefundBlock
 import com.ormo.manager.data.RefundCheck
 import com.ormo.manager.data.RefundRequest
 import com.ormo.manager.data.RefundResult
+import com.ormo.manager.data.RemoteStore
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.data.TransitionResult
 import com.ormo.manager.domain.businessDayStartOf
 import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.OptionGroup
+import com.ormo.manager.domain.ServerCategory
+import com.ormo.manager.domain.canAdd
 import com.ormo.manager.domain.isPickupOverdue
 import com.ormo.manager.domain.Order
 import com.ormo.manager.domain.OrderStatus
@@ -40,6 +44,7 @@ import com.ormo.manager.network.ApiException
 import com.ormo.manager.payment.FakePaymentGateway
 import com.ormo.manager.payment.PaymentGateway
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -86,11 +91,15 @@ private data class StoreState(
 )
 
 /** "조리 완료" 뒤 되돌릴 수 있는 시간. 이 동안은 아직 확정(저장)하지 않는다. */
+/** 10초 동안 되돌릴 수 있는 처리 */
+enum class UndoKind { ACCEPTED, COOKED }
+
 data class UndoState(
     val orderNo: String,
     val pickupNo: Int,
     val secondsLeft: Int,
     val movedAt: Long,
+    val kind: UndoKind,
 )
 
 /** 로그인 직후 주문을 불러오는 단계(Figma 1.1.6) */
@@ -186,6 +195,12 @@ sealed interface OrderEvent {
     /** 서버가 품절을 바꾸지 않았다. [orderNo]로 [OrderViewModel.retry]를 부른다. */
     data class SoldOutFailed(val retryKey: String) : OrderEvent
 
+    /** 메뉴를 바꾸려면 2차 비밀번호를 다시 확인해야 한다. */
+    data object MenuPinRequired : OrderEvent
+
+    /** 서버가 메뉴를 바꾸지 않았다. [serverMessage]가 있으면 그 이유다. */
+    data class MenuChangeFailed(val serverMessage: String?) : OrderEvent
+
     /** [OrderViewModel.retry]로 다시 시도할 수 있다. */
     data class PaymentCancelFailed(val orderNo: String, val pickupNo: Int) : OrderEvent
 }
@@ -209,6 +224,12 @@ class OrderViewModel(
 
     /** 서버 메뉴를 받았는지. 서버를 쓰지 않으면 null */
     val menuLoad: StateFlow<MenuLoad>? = serverMenu?.state
+
+    /** 서버가 메뉴 추가 · 수정을 지원하는지. 서버를 쓰지 않으면 null */
+    val menuEditable: StateFlow<Boolean>? = serverMenu?.editable
+
+    /** 서버의 메뉴 분류. 서버를 쓰지 않으면 null */
+    val menuCategories: StateFlow<List<ServerCategory>>? = serverMenu?.categories
 
     private val dialog = MutableStateFlow<OrderDialog?>(null)
     private val undo = MutableStateFlow<UndoState?>(null)
@@ -266,6 +287,9 @@ class OrderViewModel(
     /** 서버에 처리를 보내고 답을 기다리는 주문 */
     private val sending = mutableSetOf<String>()
 
+    /** 수락을 보내는 중인 주문 → 누른 시각. 답이 올 때까지 제조중에 보여준다. */
+    private val sendingAccept = MutableStateFlow<Map<String, Long>>(emptyMap())
+
     /** 조리 완료를 보내는 중인 주문 → 누른 시각. 답이 올 때까지 픽업 대기에 보여준다. */
     private val sendingReady = MutableStateFlow<Map<String, Long>>(emptyMap())
 
@@ -296,6 +320,11 @@ class OrderViewModel(
                     arrivalSeq += 1
                     unseen.value = unseen.value + arrived
                 }
+                // 되돌릴 수 있는 동안 고객이 취소하는 등 접수 대기에서 벗어나면 수락을 보내지 않는다.
+                val waiting = undo.value?.takeIf { it.kind == UndoKind.ACCEPTED }
+                if (waiting != null && orders.none { it.orderNo == waiting.orderNo && it.status == OrderStatus.REQUESTED }) {
+                    onUndo()
+                }
                 // 처리를 보내는 중인 주문은 답을 받은 곳에서 창으로 알린다.
                 val ended = orders.filter { it.orderNo in waitingOrderNos && it.orderNo !in sending }
                 waitingOrderNos = requestedNos(orders)
@@ -311,15 +340,23 @@ class OrderViewModel(
 
     val uiState: StateFlow<OrderUiState> =
         combine(
-            repository.orders, dialog, combine(undo, sendingReady, ::Pair), combine(unseen, leaving, ::Pair), store,
-        ) { stored, dialog, (undo, sendingReady), (unseen, leaving), store ->
-            // 되돌릴 수 있는 동안과 보내는 동안에도 카드는 바로 픽업 대기에 보여준다.
-            val orders = stored.map {
-                val movedAt = if (it.orderNo == undo?.orderNo) undo.movedAt else sendingReady[it.orderNo]
-                if (movedAt != null && it.status == OrderStatus.ACCEPTED) {
-                    it.copy(status = OrderStatus.READY, readyAt = movedAt)
+            repository.orders, dialog, combine(undo, sendingAccept, sendingReady, ::Triple),
+            combine(unseen, leaving, ::Pair), store,
+        ) { stored, dialog, (undo, sendingAccept, sendingReady), (unseen, leaving), store ->
+            // 되돌릴 수 있는 동안과 보내는 동안에도 카드는 바로 옮긴 칸에 보여준다.
+            val orders = stored.map { order ->
+                val own = undo?.takeIf { it.orderNo == order.orderNo }
+                val acceptedAt = own?.takeIf { it.kind == UndoKind.ACCEPTED }?.movedAt ?: sendingAccept[order.orderNo]
+                val accepted = if (acceptedAt != null && order.status == OrderStatus.REQUESTED) {
+                    order.copy(status = OrderStatus.ACCEPTED, acceptedAt = acceptedAt)
                 } else {
-                    it
+                    order
+                }
+                val readyAt = own?.takeIf { it.kind == UndoKind.COOKED }?.movedAt ?: sendingReady[order.orderNo]
+                if (readyAt != null && accepted.status == OrderStatus.ACCEPTED) {
+                    accepted.copy(status = OrderStatus.READY, readyAt = readyAt)
+                } else {
+                    accepted
                 }
             }
             fun column(status: OrderStatus) = orders.filter { it.status == status }.sortedBy { it.createdAt }
@@ -360,7 +397,7 @@ class OrderViewModel(
         }
         dialog.value = null
         store.value = store.value.copy(dialog = null)
-        onUndoCooked()
+        onUndo()
         onNewOrdersSeen()
     }
 
@@ -406,8 +443,8 @@ class OrderViewModel(
             nextBoardPoll = 0
             emit(OrderEvent.Reconnected)
         } else {
-            // 되돌리기 시간 안의 "조리 완료"는 아직 보내지 않았으므로 취소한다.
-            onUndoCooked()
+            // 되돌리기 시간 안의 "수락" · "조리 완료"는 아직 보내지 않았으므로 취소한다.
+            onUndo()
         }
     }
 
@@ -566,12 +603,15 @@ class OrderViewModel(
         }
     }
 
-    /** 거절하며 고른 "오늘만 품절로 바꾸기"(F4) */
+    /** 거절하며 고른 "오늘만 품절로 바꾸기"(F4). 옛 서버는 "오늘만"을 몰라 그냥 품절이다. */
     private fun soldOutAfterReject(menuNames: List<String>) {
         val server = serverMenu ?: return
+        val todayOnly = server.editable.value
         menus.value
             .filter { it.name in menuNames && !it.soldOut }
-            .forEach { menu -> sendSoldOut("menu:${menu.id}", { server.setMenuSoldOut(menu.id, true) }) }
+            .forEach { menu ->
+                sendSoldOut("menu:${menu.id}", { server.setMenuSoldOut(menu.id, true, todayOnly) })
+            }
     }
 
     // ---- 메뉴·옵션 추가 · 수정 · 삭제 (Figma 3.2) --------------------------------------------
@@ -579,22 +619,64 @@ class OrderViewModel(
 
     private val canEditMenus get() = store.value.status == StoreStatus.Closed
 
-    fun onSaveMenu(original: String?, item: MenuItem): Boolean =
-        canEditMenus && !blockedOffline(forOrders = false) && menuRepository.saveMenu(original, item)
+    /** 반영했으면 true. 서버 메뉴는 서버가 받아들여야 true다. */
+    suspend fun saveMenu(original: String?, item: MenuItem): Boolean {
+        val server = serverMenu
+            ?: return canEditMenus && !blockedOffline(forOrders = false) && menuRepository.saveMenu(original, item)
+        if (!canEditMenus || blockedOffline(forOrders = false)) return false
+        val menuId = original?.let { name -> menus.value.firstOrNull { it.name == name }?.id ?: return false }
+        return sendMenuEdit { server.saveMenu(menuId, item) } == MenuEdit.Done
+    }
 
     fun onDeleteMenu(name: String) {
         if (!canEditMenus || blockedOffline(forOrders = false)) return
-        menuRepository.removeMenu(name)?.let { emit(OrderEvent.MenuDeleted(it)) }
+        val server = serverMenu
+        if (server == null) {
+            menuRepository.removeMenu(name)?.let { emit(OrderEvent.MenuDeleted(it)) }
+            return
+        }
+        val index = menus.value.indexOfFirst { it.name == name }
+        if (index < 0) return
+        val removed = RemovedMenu(menus.value[index], index)
+        viewModelScope.launch {
+            if (sendMenuEdit { server.deleteMenu(removed.item.id) } == MenuEdit.Done) {
+                emit(OrderEvent.MenuDeleted(removed))
+            }
+        }
     }
 
-    /** 삭제 되돌리기. 그 사이 영업을 시작했어도 되돌릴 수 있다. */
+    /** 삭제 되돌리기. 앱 안의 메뉴는 그 사이 영업을 시작했어도 되돌릴 수 있고, 서버는 마감 중에만 받는다. */
     fun onRestoreMenu(removed: RemovedMenu) {
         if (blockedOffline(forOrders = false)) return
-        menuRepository.restoreMenu(removed)
+        val server = serverMenu ?: return menuRepository.restoreMenu(removed)
+        viewModelScope.launch { sendMenuEdit { server.restoreMenu(removed.item.id) } }
     }
 
-    fun onAddOptionGroup(group: OptionGroup, menuNames: Set<String>): Boolean =
-        canEditMenus && !blockedOffline(forOrders = false) && menuRepository.addOptionGroup(group, menuNames)
+    suspend fun addOptionGroup(group: OptionGroup, menuNames: Set<String>): Boolean {
+        val server = serverMenu
+            ?: return canEditMenus && !blockedOffline(forOrders = false) &&
+                menuRepository.addOptionGroup(group, menuNames)
+        if (!canEditMenus || blockedOffline(forOrders = false) || !optionGroups.value.canAdd(group)) return false
+        val menuIds = menus.value.filter { it.name in menuNames }.map { it.id }
+        val result = sendMenuEdit { server.addOptionGroup(group, menuIds) }
+        return result == MenuEdit.Done || result == MenuEdit.Kept
+    }
+
+    /** 서버 메뉴의 사진 올리기 */
+    suspend fun uploadMenuPhoto(jpeg: ByteArray): Result<String> =
+        serverMenu?.uploadPhoto(jpeg) ?: Result.failure(IllegalStateException("서버를 쓰지 않는다"))
+
+    /** 편집 창을 닫아도 보낸 요청은 끝까지 간다. 실패는 알림으로 알린다. */
+    private suspend fun sendMenuEdit(request: suspend () -> MenuEdit): MenuEdit = viewModelScope.async {
+        request().also { result ->
+            when (result) {
+                MenuEdit.PinRequired -> emit(OrderEvent.MenuPinRequired)
+                is MenuEdit.Rejected -> emit(OrderEvent.MenuChangeFailed(result.message))
+                MenuEdit.Failed -> emit(OrderEvent.MenuChangeFailed(null))
+                MenuEdit.Done, MenuEdit.Kept -> Unit
+            }
+        }
+    }.await()
 
     // ---- 영업 상태 (Figma 3.1) ------------------------------------------------------------
 
@@ -627,14 +709,22 @@ class OrderViewModel(
     }
 
     private fun pause(minutes: Int?, reason: PauseReason) {
-        changeStore(RemoteStoreStatus.PAUSED, retry = { pause(minutes, reason) }) {
-            val until = minutes?.let { clock() + it * 60_000L }
+        changeStore(
+            RemoteStoreStatus.PAUSED,
+            retry = { pause(minutes, reason) },
+            pauseMinutes = minutes,
+            pauseReason = reason,
+        ) { saved ->
+            val until = saved?.pauseUntil ?: minutes?.let { clock() + it * 60_000L }
             store.value = StoreState(StoreStatus.Paused(until, reason))
         }
     }
 
     fun onCloseClick() {
-        if (store.value.status == StoreStatus.Closed || blockedOffline() || showIfCloseBlocked()) return
+        if (store.value.status == StoreStatus.Closed || blockedOffline()) return
+        // 되돌릴 수 있는 수락을 접수 대기로 세어 취소하지 않도록 먼저 확정한다.
+        commitPending()
+        if (showIfCloseBlocked()) return
         store.value = store.value.copy(dialog = StoreDialog.CloseConfirm)
     }
 
@@ -650,8 +740,11 @@ class OrderViewModel(
     }
 
     private fun unfinishedCount(): Int = repository.orders.value.count {
-        it.status == OrderStatus.ACCEPTED || it.status == OrderStatus.READY
+        it.status == OrderStatus.ACCEPTED || it.status == OrderStatus.READY || it.orderNo in sendingAccept.value
     }
+
+    private fun isBeingAccepted(orderNo: String): Boolean =
+        orderNo in sendingAccept.value || undo.value?.let { it.orderNo == orderNo && it.kind == UndoKind.ACCEPTED } == true
 
     /** [마감하기]. 접수 대기가 남아 있으면 한 번 더 묻는다. */
     fun onCloseConfirm() {
@@ -662,8 +755,11 @@ class OrderViewModel(
     }
 
     private fun closeUnlessPending() {
+        commitPending()
         if (showIfCloseBlocked()) return
-        val waiting = repository.orders.value.count { it.status == OrderStatus.REQUESTED }
+        val waiting = repository.orders.value.count {
+            it.status == OrderStatus.REQUESTED && it.orderNo !in sendingAccept.value
+        }
         if (waiting > 0) {
             store.value = store.value.copy(dialog = StoreDialog.CloseWithPending(waiting))
         } else {
@@ -683,8 +779,12 @@ class OrderViewModel(
     fun onCancelPendingAndClose() {
         if (store.value.dialog !is StoreDialog.CloseWithPending) return
         store.value = store.value.copy(dialog = null)
-        if (blockedOffline() || showIfCloseBlocked()) return
-        val waiting = repository.orders.value.filter { it.status == OrderStatus.REQUESTED }
+        if (blockedOffline()) return
+        commitPending()
+        if (showIfCloseBlocked()) return
+        val waiting = repository.orders.value.filter {
+            it.status == OrderStatus.REQUESTED && it.orderNo !in sendingAccept.value
+        }
         if (repository.isRemote) return rejectAllAndClose(waiting)
         viewModelScope.launch {
             var allCanceled = true
@@ -727,6 +827,20 @@ class OrderViewModel(
         val until = status.until ?: return
         if (clock() < until || changingStore || clock() < nextAutoReopen) return
         nextAutoReopen = clock() + AUTO_REOPEN_RETRY_MILLIS
+        val gateway = storeGateway ?: return reopenAfterPause()
+        val changesBefore = storeChanges
+        viewModelScope.launch {
+            val remote = gateway.fetchStatus().getOrNull()
+            if (changesBefore != storeChanges || changingStore) return@launch
+            // 다른 곳에서 마감했거나 중지를 늘렸으면 열지 않고 따라간다.
+            if (remote != null && !pauseIsOver(remote)) follow(remote) else reopenAfterPause()
+        }
+    }
+
+    private fun pauseIsOver(remote: RemoteStore): Boolean = remote.status == RemoteStoreStatus.PAUSED &&
+        (!remote.tracksPause || remote.pauseUntil?.let { it <= clock() } == true)
+
+    private fun reopenAfterPause() {
         // 실패하면 계속 다시 보내되, 알림은 한 번만 띄운다.
         changeStore(RemoteStoreStatus.OPEN, retry = ::onOpenStore, announceFailure = !autoReopenFailed) {
             store.value = store.value.copy(status = StoreStatus.Open)
@@ -741,20 +855,22 @@ class OrderViewModel(
         to: RemoteStoreStatus,
         retry: () -> Unit,
         announceFailure: Boolean = true,
-        apply: () -> Unit,
+        pauseMinutes: Int? = null,
+        pauseReason: PauseReason? = null,
+        apply: (RemoteStore?) -> Unit,
     ) {
-        val gateway = storeGateway ?: return apply()
+        val gateway = storeGateway ?: return apply(null)
         if (changingStore) return
         changingStore = true
         storeChanges += 1
         viewModelScope.launch {
-            val result = gateway.changeStatus(to)
+            val result = gateway.changeStatus(to, pauseMinutes, pauseReason)
             changingStore = false
             if (result.isSuccess) {
                 // 앞서 실패한 변경의 "다시 시도"가 지금 상태를 덮지 않게 한다.
                 failedRequests.remove(STORE_RETRY_KEY)
                 autoReopenFailed = false
-                apply()
+                apply(result.getOrNull())
             } else if (activeOrdersRemain(result.exceptionOrNull())) {
                 onServerRefusedClose(result.exceptionOrNull())
             } else {
@@ -794,15 +910,34 @@ class OrderViewModel(
         val remote = gateway.fetchStatus().getOrNull() ?: return false
         nextStoreSync = clock() + STORE_SYNC_MILLIS
         if (changesBefore != storeChanges || changingStore) return true
+        follow(remote)
+        return true
+    }
+
+    /** 서버가 아는 상태를 화면에 옮긴다. */
+    private fun follow(remote: RemoteStore) {
         val current = store.value.status
-        val status = when (remote) {
+        val status = when (remote.status) {
             RemoteStoreStatus.OPEN -> StoreStatus.Open
             RemoteStoreStatus.CLOSED -> StoreStatus.Closed
-            // 여기서 중지한 것이면 시각과 사유를 그대로 둔다.
-            RemoteStoreStatus.PAUSED -> current as? StoreStatus.Paused ?: StoreStatus.Paused(null, null)
+            RemoteStoreStatus.PAUSED -> if (remote.tracksPause) {
+                StoreStatus.Paused(remote.pauseUntil, remote.pauseReason)
+            } else {
+                // 옛 서버는 중지 중인 것만 안다. 여기서 중지한 것이면 시각과 사유를 그대로 둔다.
+                current as? StoreStatus.Paused ?: StoreStatus.Paused(null, null)
+            }
         }
-        if (status != current) store.value = StoreState(status)
-        return true
+        if (status == current) return
+        // 중지 시간이 다 되어 서버가 연 것이다. 시계 차이는 1분까지 봐준다.
+        val until = (current as? StoreStatus.Paused)?.until
+        val resumed = status == StoreStatus.Open && until != null && until - clock() <= 60_000L
+        // 중지 내용만 바뀌었으면 떠 있는 창을 닫지 않는다.
+        store.value = if (status is StoreStatus.Paused && current is StoreStatus.Paused) {
+            store.value.copy(status = status)
+        } else {
+            StoreState(status)
+        }
+        if (resumed) emit(OrderEvent.StoreResumed(automatic = true))
     }
 
     /** 다른 곳에서 바꾼 상태를 따라간다. 실패하면 조용히 다음 차례에 다시 묻는다. */
@@ -818,24 +953,30 @@ class OrderViewModel(
 
     // ---- 접수 대기 -----------------------------------------------------------------------
 
+    /** 수락: 카드는 바로 옮기고, 10초 뒤에 확정한다. 접수 기한이 얼마 남지 않았으면 바로 확정한다. */
     fun onAccept(orderNo: String) {
-        if (blockedOffline()) return
+        if (blockedOffline() || orderNo in sending) return
+        if (undo.value?.orderNo == orderNo) return
         markSeen(orderNo)
         if (showIfCanceledByCustomer(orderNo)) return
+        // 10초 안에 다른 카드를 처리하면 앞 건은 바로 확정한다.
+        commitPending()
         val order = repository.get(orderNo) ?: return
-        if (repository.isRemote) {
-            if (order.status == OrderStatus.REQUESTED) {
-                send(order, OrderAction.Accept) { emit(OrderEvent.Accepted(order.pickupNo)) }
-            }
-            return
-        }
-        if (order.status == OrderStatus.REQUESTED && isExpired(order)) {
+        if (order.status != OrderStatus.REQUESTED) return
+        if (!repository.isRemote && isExpired(order)) {
             dialog.value = OrderDialog.Expired(order)
             autoCancel(order)
             return
         }
-        if (repository.transition(orderNo, OrderStatus.ACCEPTED) == TransitionResult.APPLIED) {
-            emit(OrderEvent.Accepted(order.pickupNo))
+        val remaining = order.requestRemainingMillis(clock()) ?: 0L
+        val accepted = { emit(OrderEvent.Accepted(order.pickupNo)) }
+        if (remaining > UNDO_SECONDS * 1_000L + UNDO_SEND_MARGIN_MILLIS) {
+            startUndo(order, UndoKind.ACCEPTED)
+        } else if (repository.isRemote) {
+            // 기한이 빠듯하면 서버가 받아들인 뒤에 옮긴다.
+            send(order, OrderAction.Accept, onDone = accepted)
+        } else if (repository.transition(orderNo, OrderStatus.ACCEPTED) == TransitionResult.APPLIED) {
+            accepted()
         }
     }
 
@@ -900,7 +1041,7 @@ class OrderViewModel(
         if (load.value != BoardLoad.DONE) return
 
         repository.orders.value
-            .filter { it.status == OrderStatus.REQUESTED }
+            .filter { it.status == OrderStatus.REQUESTED && !isBeingAccepted(it.orderNo) }
             .forEach(::warnBeforeAutoCancel)
 
         if (!connected.value) return
@@ -946,7 +1087,7 @@ class OrderViewModel(
                 onBoardReceived()
             } else if (clock() - lastBoardSuccess >= BOARD_STALE_MILLIS) {
                 boardStale.value = true
-                onUndoCooked()
+                onUndo()
             }
             pollingBoard = false
         }
@@ -1035,6 +1176,13 @@ class OrderViewModel(
             }
         }
         sending.remove(orderNo)
+        // 수락이 되지 않았으면 그 위에 누른 "조리 완료"도 보내지 않는다.
+        if (orderNo in sendingAccept.value && repository.get(orderNo)?.status != OrderStatus.ACCEPTED &&
+            undo.value?.orderNo == orderNo
+        ) {
+            onUndo()
+        }
+        sendingAccept.value = sendingAccept.value - orderNo
         sendingReady.value = sendingReady.value - orderNo
         return failed == null && result != ActionResult.RequestExpired
     }
@@ -1062,38 +1210,52 @@ class OrderViewModel(
 
     /** 조리 완료: 카드는 바로 옮기고, 10초 뒤에 확정한다. */
     fun onCooked(orderNo: String) {
-        if (blockedOffline() || orderNo in sending) return
+        if (blockedOffline() || (orderNo in sending && orderNo !in sendingAccept.value)) return
         // 10초 안에 다른 카드를 처리하면 앞 건은 바로 확정한다.
-        commitReady()
+        commitPending()
         val order = repository.get(orderNo) ?: return
-        if (!OrderTransitions.canTransition(order.status, OrderStatus.READY)) return
-        undo.value = UndoState(orderNo, order.pickupNo, UNDO_SECONDS, clock())
+        // 방금 확정해 답을 기다리는 수락은 제조중으로 본다.
+        val status = if (orderNo in sendingAccept.value) OrderStatus.ACCEPTED else order.status
+        if (!OrderTransitions.canTransition(status, OrderStatus.READY)) return
+        startUndo(order, UndoKind.COOKED)
+    }
+
+    private fun startUndo(order: Order, kind: UndoKind) {
+        undo.value = UndoState(order.orderNo, order.pickupNo, UNDO_SECONDS, clock(), kind)
         undoJob = viewModelScope.launch {
             for (left in UNDO_SECONDS - 1 downTo 1) {
                 delay(1_000)
                 undo.value = undo.value?.copy(secondsLeft = left)
             }
             delay(1_000)
-            commitReady()
+            commitPending()
         }
     }
 
-    fun onUndoCooked() {
+    /** [되돌리기]: 아직 확정하지 않은 처리를 취소한다. */
+    fun onUndo() {
         undoJob?.cancel()
         undo.value = null
     }
 
-    private fun commitReady() {
+    private fun commitPending() {
         val waiting = undo.value ?: return
         undoJob?.cancel()
-        if (repository.isRemote) {
-            val order = repository.get(waiting.orderNo)
-            if (order?.status == OrderStatus.ACCEPTED) {
+        val order = repository.get(waiting.orderNo)
+        when (waiting.kind) {
+            UndoKind.ACCEPTED -> if (!repository.isRemote) {
+                repository.transition(waiting.orderNo, OrderStatus.ACCEPTED)
+            } else if (order?.status == OrderStatus.REQUESTED && order.orderNo !in sending) {
+                // 답이 올 때까지 제조중에 그대로 보여준다.
+                sendingAccept.value = sendingAccept.value + (order.orderNo to waiting.movedAt)
+                send(order, OrderAction.Accept)
+            }
+            UndoKind.COOKED -> if (!repository.isRemote) {
+                repository.transition(waiting.orderNo, OrderStatus.READY)
+            } else if (order?.status == OrderStatus.ACCEPTED) {
                 sendingReady.value = sendingReady.value + (order.orderNo to waiting.movedAt)
                 send(order, OrderAction.Ready)
             }
-        } else {
-            repository.transition(waiting.orderNo, OrderStatus.READY)
         }
         undo.value = null
     }
@@ -1103,7 +1265,7 @@ class OrderViewModel(
     fun onPickedUp(orderNo: String) {
         if (blockedOffline()) return
         if (repository.isRemote) return pickUpRemote(orderNo)
-        if (undo.value?.orderNo == orderNo) commitReady()
+        if (undo.value?.orderNo == orderNo) commitPending()
         val order = repository.get(orderNo) ?: return
         if (repository.transition(orderNo, OrderStatus.COMPLETED) == TransitionResult.APPLIED) {
             emit(OrderEvent.PickedUp(order.pickupNo))
@@ -1111,15 +1273,16 @@ class OrderViewModel(
     }
 
     private fun pickUpRemote(orderNo: String) {
+        if (orderNo in sending) return
         val order = repository.get(orderNo) ?: return
         val done: () -> Unit = { emit(OrderEvent.PickedUp(order.pickupNo)) }
-        val waiting = undo.value?.takeIf { it.orderNo == orderNo }
+        val waiting = undo.value?.takeIf { it.orderNo == orderNo && it.kind == UndoKind.COOKED }
         if (waiting == null) {
             if (order.status == OrderStatus.READY) send(order, OrderAction.Complete, onDone = done)
             return
         }
         // 되돌리기 시간 안이면 조리 완료부터 차례로 보낸다.
-        onUndoCooked()
+        onUndo()
         sendingReady.value = sendingReady.value + (orderNo to waiting.movedAt)
         send(order, OrderAction.Ready, OrderAction.Complete, onDone = done)
     }
@@ -1337,6 +1500,9 @@ class OrderViewModel(
 
     companion object {
         const val UNDO_SECONDS = 10
+
+        /** 되돌리기가 끝난 뒤 수락을 보낼 여유. 접수 기한이 이보다 빠듯하면 수락을 바로 확정한다. */
+        const val UNDO_SEND_MARGIN_MILLIS = 3_000L
         const val CANCELED_CARD_MILLIS = 5_000L
         const val STORE_RETRY_KEY = "store-status"
         const val STORE_SYNC_MILLIS = 30_000L

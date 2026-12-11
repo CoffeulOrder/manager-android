@@ -12,6 +12,7 @@ import okhttp3.HttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
@@ -19,7 +20,7 @@ import java.lang.reflect.Type
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 
-enum class HttpMethod { GET, POST, PATCH, PUT }
+enum class HttpMethod { GET, POST, PATCH, PUT, DELETE }
 
 /** 성공 응답. [status]는 HTTP 상태(거절의 환불 처리 중은 202). */
 data class ApiSuccess<T>(val data: T, val status: Int)
@@ -42,6 +43,7 @@ class ApiClient(
     /**
      * @param type data의 형. 돌려받을 값이 없으면 [Unit]
      * @param authorized false면 토큰이 있어도 보내지 않는다(로그인 · 토큰 재발급).
+     * @param content JSON이 아닌 본문(사진 올리기). 있으면 [body]는 쓰지 않는다.
      */
     suspend fun <T> send(
         method: HttpMethod,
@@ -51,8 +53,9 @@ class ApiClient(
         body: Any? = null,
         authorized: Boolean = true,
         headers: Map<String, String> = emptyMap(),
+        content: RequestBody? = null,
     ): Result<ApiSuccess<T>> = suspendCancellableCoroutine { continuation ->
-        val call = http.newCall(request(method, path, query, body, authorized, headers))
+        val call = http.newCall(request(method, path, query, body, authorized, headers, content))
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(
             object : Callback {
@@ -88,6 +91,7 @@ class ApiClient(
         body: Any?,
         authorized: Boolean,
         headers: Map<String, String> = emptyMap(),
+        raw: RequestBody? = null,
     ): Request {
         val url = baseUrl.newBuilder().addPathSegments(path.trimStart('/'))
         query.forEach { (name, value) -> url.addQueryParameter(name, value) }
@@ -95,7 +99,7 @@ class ApiClient(
         val content = if (method == HttpMethod.GET) {
             null
         } else {
-            (body?.let(gson::toJson) ?: "").toRequestBody(JSON)
+            raw ?: (body?.let(gson::toJson) ?: "").toRequestBody(JSON)
         }
         val request = Request.Builder().url(url.build()).method(method.name, content)
         headers.forEach { (name, value) -> request.header(name, value) }

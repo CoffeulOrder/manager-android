@@ -149,6 +149,17 @@ private fun ColumnScope.SignInForm(
     }
 
     Head(stringResource(R.string.login_title))
+    if (state.notice == LoginNotice.PASSWORD_CHANGED) {
+        Text(
+            stringResource(R.string.login_password_changed),
+            style = OrmoType.BodyMdRegular,
+            color = OrmoColors.TextSecondary,
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .padding(bottom = 24.dp)
+                .fillMaxWidth(),
+        )
+    }
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         AuthField(
             label = stringResource(R.string.login_id),
@@ -179,6 +190,7 @@ private fun ColumnScope.SignInForm(
             when (state.error) {
                 LoginError.REJECTED -> FieldError(stringResource(R.string.login_rejected))
                 LoginError.LOCKED -> FieldError(stringResource(R.string.login_locked))
+                LoginError.UNUSABLE -> FieldError(stringResource(R.string.login_unusable))
                 LoginError.UNAVAILABLE -> FieldError(stringResource(R.string.login_unavailable))
                 null -> Unit
             }
@@ -242,6 +254,9 @@ private fun ChangePasswordForm(state: LoginUiState, onChange: (String, String) -
                 onImeAction = { focusManager.moveFocus(FocusDirection.Down) },
             )
             PasswordRules(password)
+            if (state.passwordChangeError == PasswordChangeError.SAME_AS_CURRENT) {
+                FieldError(stringResource(R.string.password_same_as_current))
+            }
         }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             AuthField(
@@ -255,7 +270,11 @@ private fun ChangePasswordForm(state: LoginUiState, onChange: (String, String) -
                 onFocusChange = { confirmFocused = it },
             )
             if (mismatch) FieldError(stringResource(R.string.password_mismatch))
-            if (state.passwordChangeFailed) FieldError(stringResource(R.string.password_failed))
+            if (state.passwordChangeError == PasswordChangeError.UNAVAILABLE ||
+                state.passwordChangeError == PasswordChangeError.LOCKED
+            ) {
+                FieldError(stringResource(R.string.password_failed))
+            }
         }
     }
     ActionButton(

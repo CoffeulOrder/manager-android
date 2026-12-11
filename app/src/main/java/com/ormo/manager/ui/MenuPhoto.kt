@@ -61,9 +61,11 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.ormo.manager.R
 import com.ormo.manager.domain.CropWindow
+import com.ormo.manager.domain.PHOTO_OUTPUT_SIZE
 import com.ormo.manager.domain.PhotoProblem
 import com.ormo.manager.domain.checkPhoto
 import com.ormo.manager.domain.formatWon
+import com.ormo.manager.network.defaultHttpClient
 import com.ormo.manager.ui.theme.OrmoColors
 import com.ormo.manager.ui.theme.OrmoType
 import kotlin.math.roundToInt
@@ -71,6 +73,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 
 private val SlotSize = 164.dp
 
@@ -282,11 +285,30 @@ fun PhotoSlot(state: MenuPhotoState, photo: String?, modifier: Modifier = Modifi
     }
 }
 
-/** 저장된 사진 파일을 칸에 꽉 채워 그린다. */
+private val photoHttp by lazy { defaultHttpClient() }
+
+/** 앱 안의 파일이거나 서버의 사진 주소. 읽지 못하면 null */
+private fun loadPhoto(source: String): Bitmap? {
+    if (!source.startsWith("http")) return BitmapFactory.decodeFile(source)
+    return runCatching {
+        // 사진 주소에는 로그인 토큰을 보내지 않는다.
+        photoHttp.newCall(Request.Builder().url(source).build()).execute().use { response ->
+            val bytes = response.body?.bytes()?.takeIf { response.isSuccessful } ?: return@use null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / sample > PHOTO_OUTPUT_SIZE * 2) sample *= 2
+            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+        }
+    }.getOrNull()
+}
+
+/** 저장된 사진을 칸에 꽉 채워 그린다. */
 @Composable
 fun PhotoImage(path: String, modifier: Modifier = Modifier) {
     val image by produceState<ImageBitmap?>(null, path) {
-        value = withContext(Dispatchers.IO) { BitmapFactory.decodeFile(path)?.asImageBitmap() }
+        value = withContext(Dispatchers.IO) { loadPhoto(path)?.asImageBitmap() }
     }
     image?.let { Image(it, contentDescription = null, contentScale = ContentScale.Crop, modifier = modifier) }
 }
