@@ -26,6 +26,7 @@ import com.ormo.manager.data.RemoteStore
 import com.ormo.manager.data.RemoteStoreStatus
 import com.ormo.manager.data.StoreGateway
 import com.ormo.manager.data.TransitionResult
+import com.ormo.manager.domain.businessDateOf
 import com.ormo.manager.domain.businessDayStartOf
 import com.ormo.manager.domain.MenuItem
 import com.ormo.manager.domain.OptionGroup
@@ -55,6 +56,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 import java.time.ZoneId
 import java.util.UUID
 
@@ -115,6 +117,20 @@ enum class BoardLoad {
     SLOW,
 }
 
+/** `주문 내역`에서 오늘이 아닌 날을 골랐을 때 그 날의 내역 */
+sealed interface PastDay {
+    val date: LocalDate
+
+    /** 불러오는 중 */
+    data class Loading(override val date: LocalDate) : PastDay
+
+    /** 불러오지 못했다. 이전 날의 내역을 대신 보여주지 않는다. */
+    data class Failed(override val date: LocalDate) : PastDay
+
+    /** 최근 주문이 위 */
+    data class Loaded(override val date: LocalDate, val orders: List<Order>) : PastDay
+}
+
 data class OrderUiState(
     /** 접수 대기. 열 안은 모두 접수 시각 순(먼저 온 주문이 위) */
     val pending: List<Order> = emptyList(),
@@ -124,6 +140,10 @@ data class OrderUiState(
     val ready: List<Order> = emptyList(),
     /** 오늘 내역(영업일 기준). 최근 주문이 위 */
     val history: List<Order> = emptyList(),
+    /** 오늘이 아닌 날의 주문 내역. 오늘을 보고 있으면 null */
+    val pastDay: PastDay? = null,
+    /** 환불할 수 있는 기간이 지난 것으로 확인한 주문 */
+    val refundExpired: Set<String> = emptySet(),
     val dialog: OrderDialog? = null,
     val undo: UndoState? = null,
     /** 아직 확인하지 않은 새 주문 수. 0보다 크면 알림음을 반복한다. */
@@ -263,6 +283,16 @@ class OrderViewModel(
 
     /** 이보다 먼저 끝난 주문은 오늘 내역에 보이지 않는다. 영업을 시작할 때 그날의 시작으로 옮긴다. */
     private val historyFrom = MutableStateFlow(0L)
+
+    /** 오늘이 아닌 날을 골랐다. [DayLoad.nos]가 null이면 불러오는 중이다. */
+    private data class DayLoad(val date: LocalDate, val nos: List<String>?, val failed: Boolean = false)
+
+    private val dayLoad = MutableStateFlow<DayLoad?>(null)
+
+    /** 다른 날의 내역으로 받은 주문. 오늘 내역에 섞이지 않게 거른다. */
+    private val otherDayNos = MutableStateFlow<Set<String>>(emptySet())
+    private val refundExpired = MutableStateFlow<Set<String>>(emptySet())
+    private var dayJob: Job? = null
     private var undoJob: Job? = null
     private val connected = MutableStateFlow(true)
     private val load = MutableStateFlow(BoardLoad.DONE)
@@ -383,6 +413,26 @@ class OrderViewModel(
             .combine(historyFrom) { state, from ->
                 state.copy(history = state.history.filter { (it.closedAt ?: it.updatedAt) >= from })
             }
+            .combine(otherDayNos) { state, others ->
+                if (others.isEmpty()) state else state.copy(history = state.history.filter { it.orderNo !in others })
+            }
+            .combine(refundExpired) { state, expired -> state.copy(refundExpired = expired) }
+            .combine(dayLoad) { state, picked ->
+                state.copy(
+                    pastDay = when {
+                        picked == null -> null
+                        picked.failed -> PastDay.Failed(picked.date)
+                        picked.nos == null -> PastDay.Loading(picked.date)
+                        else -> {
+                            val nos = picked.nos.toSet()
+                            PastDay.Loaded(
+                                picked.date,
+                                repository.orders.value.filter { it.orderNo in nos }.sortedByDescending { it.createdAt },
+                            )
+                        }
+                    },
+                )
+            }
             .stateIn(viewModelScope, SharingStarted.Eagerly, OrderUiState())
 
     // ---- 서비스 점검 (Figma 5.2.1) --------------------------------------------------------
@@ -498,10 +548,55 @@ class OrderViewModel(
     /** 오늘 내역 탭을 열었다. */
     fun onHistoryOpened() = refreshHistory()
 
+    /**
+     * `주문 내역`에서 날짜를 골랐다(탭을 열 때도 오늘로 부른다). 오늘은 [onHistoryOpened]와 같다.
+     * 지난 날은 그 날의 내역을 서버에서 받아 오며, 못 받으면 [PastDay.Failed]로 알린다.
+     */
+    fun onHistoryDayChosen(date: LocalDate) {
+        dayJob?.cancel()
+        if (!date.isBefore(businessDateOf(clock(), zone))) {
+            dayLoad.value = null
+            refreshHistory()
+            return
+        }
+        dayLoad.value = DayLoad(date, null)
+        dayJob = viewModelScope.launch {
+            val nos = if (underMaintenance) null else repository.loadDay(date)
+            if (nos == null) {
+                dayLoad.value = DayLoad(date, null, failed = true)
+            } else {
+                otherDayNos.value = otherDayNos.value + nos
+                dayLoad.value = DayLoad(date, nos)
+            }
+        }
+    }
+
     /** 내역에서 주문을 골랐다. 환불이 끝났는지 모르면 확인한다. */
     fun onHistorySelected(orderNo: String) {
-        if (!repository.isRemote || repository.get(orderNo)?.refundPending != true) return
+        val order = repository.get(orderNo) ?: return
+        checkRefundWindow(order)
+        if (!repository.isRemote || order.refundPending != true) return
         viewModelScope.launch { repository.loadDetail(orderNo) }
+    }
+
+    /**
+     * 지난 날의 주문은 환불할 수 있는 기간이 지났을 수 있다. 서버에 물어 지났으면 버튼을 막는다.
+     * 앱 안의 예시 주문은 서버가 없어 [EXAMPLE_REFUND_DAYS]일이 지나면 막는다.
+     */
+    private fun checkRefundWindow(order: Order) {
+        if (order.orderNo in refundExpired.value) return
+        if (!OrderTransitions.canTransition(order.status, OrderStatus.REFUNDED)) return
+        val day = businessDateOf(order.createdAt, zone)
+        val today = businessDateOf(clock(), zone)
+        if (!day.isBefore(today)) return
+        if (!repository.isRemote) {
+            if (!day.isAfter(today.minusDays(EXAMPLE_REFUND_DAYS))) refundExpired.value += order.orderNo
+            return
+        }
+        viewModelScope.launch {
+            val check = repository.checkRefund(order.orderNo)
+            if ((check as? RefundCheck.Blocked)?.why == RefundBlock.EXPIRED) refundExpired.value += order.orderNo
+        }
     }
 
     private fun refreshHistory() {
@@ -1510,6 +1605,9 @@ class OrderViewModel(
         const val BOARD_POLL_MILLIS = 3_000L
         const val BOARD_STALE_MILLIS = 15_000L
         const val HISTORY_POLL_MILLIS = 60_000L
+
+        /** 예시 주문에서 환불 기간이 지난 것으로 보는 날 수 */
+        const val EXAMPLE_REFUND_DAYS = 3L
         const val AUTO_REOPEN_RETRY_MILLIS = 10_000L
         private const val SKELETON_AFTER_MILLIS = 1_000L
         private const val SLOW_AFTER_MILLIS = 10_000L

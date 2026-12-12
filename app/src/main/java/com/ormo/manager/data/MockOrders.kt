@@ -7,6 +7,8 @@ import com.ormo.manager.domain.PickupMethod
 import com.ormo.manager.domain.PickupMethod.DINE_IN
 import com.ormo.manager.domain.PickupMethod.TAKEOUT
 import com.ormo.manager.domain.RejectReason
+import java.time.LocalDate
+import java.time.ZoneId
 
 /** 서버 연동 전 예시 주문(Figma 화면의 예시와 같다). 서버 연동 시 "테스트 주문 추가" 버튼과 함께 제거한다. */
 object MockOrders {
@@ -151,6 +153,35 @@ object MockOrders {
         "채원" to listOf(latte("HOT", "블렌드 원두")),
         "지호" to listOf(dolce("ICE", "사이즈업"), icedTea("ICE")),
     )
+
+    /**
+     * 지난 [date]에 끝난 예시 주문. 같은 날짜는 언제나 같은 주문이 나온다(주문번호도 날짜로 정한다).
+     * 예시 데이터로 실행할 때 `주문 내역`의 날짜 이동을 보여 주는 데에만 쓴다.
+     */
+    fun endedOn(date: LocalDate, zone: ZoneId): List<Order> {
+        val count = 4 + date.dayOfMonth % 4
+        val closeOfDay = date.atTime(18, 0).atZone(zone).toInstant().toEpochMilli()
+        return (0 until count).map { index ->
+            val pickupNo = count - index
+            val (name, lines) = testOrderTemplates[(date.dayOfMonth + index) % testOrderTemplates.size]
+            val status = ENDED_CYCLE[(date.dayOfMonth + index) % ENDED_CYCLE.size]
+            val createdAgo = (index * 37L + 20) * MINUTE
+            order(
+                closeOfDay, pickupNo, if (index % 2 == 0) TAKEOUT else DINE_IN, name, lines, status,
+                createdAgo = createdAgo,
+                acceptedAgo = (createdAgo - MINUTE).takeIf { status in WITH_COOKING },
+                readyAgo = (createdAgo - 6 * MINUTE).takeIf { status in WITH_COOKING },
+                closedAgo = createdAgo - (if (status in WITH_COOKING) 12 else 2) * MINUTE,
+                reason = RejectReason.OUT_OF_STOCK.takeIf { status == OrderStatus.REJECTED },
+            ).copy(orderNo = "BW-${date.toEpochDay()}-$pickupNo")
+        }
+    }
+
+    private val ENDED_CYCLE = listOf(
+        OrderStatus.COMPLETED, OrderStatus.COMPLETED, OrderStatus.CUSTOMER_CANCELED, OrderStatus.COMPLETED,
+        OrderStatus.REJECTED, OrderStatus.NO_SHOW, OrderStatus.COMPLETED, OrderStatus.AUTO_CANCELED,
+    )
+    private val WITH_COOKING = setOf(OrderStatus.COMPLETED, OrderStatus.NO_SHOW)
 
     /** "테스트 주문 추가" 버튼용. [seq]가 같으면 같은 주문번호가 되므로 호출할 때마다 증가시킨다. */
     fun testOrder(seq: Int, now: Long): Order {

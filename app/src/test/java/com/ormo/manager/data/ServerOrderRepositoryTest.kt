@@ -552,6 +552,37 @@ class ServerOrderRepositoryTest {
     }
 
     @Test
+    fun loadDay_asksForThatDate_andReturnsItsEndedOrders() {
+        board()
+        refresh()
+        server.takeRequest()
+        history(
+            ended(1, "COMPLETED"),
+            ended(2, "REJECTED"),
+            ended(3, "MAKING"),
+        )
+
+        val nos = runBlocking { repository.loadDay(java.time.LocalDate.of(2026, 11, 24)) }
+
+        assertEquals("/api/v1/staff/stores/3/orders?date=2026-11-24", server.takeRequest().path)
+        assertEquals(setOf("1", "2"), nos!!.toSet())
+        assertEquals(OrderStatus.REJECTED, statusOf("2"))
+        assertNull("진행 중인 주문은 주문 내역에 넣지 않는다", repository.get("3"))
+    }
+
+    @Test
+    fun loadDay_failure_isNull_andKeepsWhatWeHave() {
+        history(ended(1, "COMPLETED"))
+        refreshHistory()
+        respond("null", status = 500, code = "C006")
+
+        val nos = runBlocking { repository.loadDay(java.time.LocalDate.of(2026, 11, 24)) }
+
+        assertNull(nos)
+        assertEquals(OrderStatus.COMPLETED, statusOf("1"))
+    }
+
+    @Test
     fun history_fromAnOldServer_addsNothingNew_andLeavesTheBoardAlone() {
         board(item(1, "REQUESTED"))
         refresh()

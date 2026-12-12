@@ -427,6 +427,20 @@ class OrderViewModelTest {
         var historyLoads = 0
         val details = mutableListOf<String>()
 
+        /** 날짜별 내역. 없는 날은 빈 내역이다. */
+        val days = mutableMapOf<java.time.LocalDate, List<Order>>()
+        val dayLoads = mutableListOf<java.time.LocalDate>()
+        var dayReachable = true
+
+        override suspend fun loadDay(date: java.time.LocalDate): List<String>? {
+            dayLoads += date
+            gate?.await()
+            if (!dayReachable) return null
+            val ended = days[date].orEmpty()
+            state.value = state.value.filter { old -> ended.none { it.orderNo == old.orderNo } } + ended
+            return ended.map { it.orderNo }
+        }
+
         override suspend fun refreshHistory(): Boolean {
             historyLoads += 1
             return true
@@ -875,6 +889,103 @@ class OrderViewModelTest {
         now += 1
         vm.onTick()
         assertEquals(3, orders.historyLoads)
+    }
+
+    private fun yesterday() = com.ormo.manager.domain.businessDateOf(now, java.time.ZoneId.systemDefault()).minusDays(1)
+
+    @Test
+    fun pastDay_isLoadedForThatDate_andKeptOutOfTodaysHistory() = runTest {
+        val orders = RemoteOrders(listOf(order("today", status = OrderStatus.COMPLETED)))
+        orders.days[yesterday()] = listOf(
+            order("old1", status = OrderStatus.COMPLETED, createdAt = START - 1_000),
+            order("old2", status = OrderStatus.REJECTED, createdAt = START - 2_000),
+        )
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onHistoryDayChosen(yesterday())
+
+        assertEquals(listOf(yesterday()), orders.dayLoads)
+        val past = vm.uiState.value.pastDay as PastDay.Loaded
+        assertEquals(yesterday(), past.date)
+        assertEquals(listOf("old1", "old2"), past.orders.map { it.orderNo })
+        assertEquals(listOf("today"), vm.uiState.value.history.map { it.orderNo })
+    }
+
+    @Test
+    fun pastDay_comingBackToToday_dropsIt_andReloadsTodaysHistory() = runTest {
+        val orders = RemoteOrders()
+        orders.days[yesterday()] = listOf(order("old", status = OrderStatus.COMPLETED))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+        vm.onHistoryDayChosen(yesterday())
+        val before = orders.historyLoads
+
+        vm.onHistoryDayChosen(com.ormo.manager.domain.businessDateOf(now, java.time.ZoneId.systemDefault()))
+
+        assertNull(vm.uiState.value.pastDay)
+        assertEquals(before + 1, orders.historyLoads)
+        assertEquals("다른 날의 주문은 오늘 내역에 섞이지 않는다", emptyList<String>(), vm.uiState.value.history.map { it.orderNo })
+    }
+
+    @Test
+    fun pastDay_failure_isShownAsFailed_andRetryLoads() = runTest {
+        val orders = RemoteOrders()
+        orders.days[yesterday()] = listOf(order("old", status = OrderStatus.COMPLETED))
+        orders.dayReachable = false
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onHistoryDayChosen(yesterday())
+        assertEquals(PastDay.Failed(yesterday()), vm.uiState.value.pastDay)
+
+        orders.dayReachable = true
+        vm.onHistoryDayChosen(yesterday())
+        assertEquals(listOf("old"), (vm.uiState.value.pastDay as PastDay.Loaded).orders.map { it.orderNo })
+    }
+
+    @Test
+    fun pastDay_isLoadingUntilTheAnswerArrives() = runTest {
+        val orders = RemoteOrders()
+        orders.days[yesterday()] = listOf(order("old", status = OrderStatus.COMPLETED))
+        val vm = remoteViewModel(orders)
+        vm.reload()
+        orders.gate = CompletableDeferred()
+
+        vm.onHistoryDayChosen(yesterday())
+        assertEquals(PastDay.Loading(yesterday()), vm.uiState.value.pastDay)
+
+        orders.gate!!.complete(Unit)
+        assertTrue(vm.uiState.value.pastDay is PastDay.Loaded)
+    }
+
+    @Test
+    fun pastDay_selectingAnOrderPastTheRefundPeriod_blocksTheButton() = runTest {
+        val old = order("old", status = OrderStatus.COMPLETED, createdAt = now - 3 * 24 * 60 * 60_000L)
+        val recent = order("recent", status = OrderStatus.COMPLETED, createdAt = now - 24 * 60 * 60_000L)
+        val orders = RemoteOrders(listOf(old, recent))
+        orders.refundCheck = RefundCheck.Blocked(RefundBlock.EXPIRED)
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onHistorySelected("old")
+
+        assertEquals(setOf("old"), vm.uiState.value.refundExpired)
+        orders.refundCheck = RefundCheck.Allowed(4_000)
+        vm.onHistorySelected("recent")
+        assertEquals("기간 안이면 막지 않는다", setOf("old"), vm.uiState.value.refundExpired)
+    }
+
+    @Test
+    fun todaysOrder_isNeverCheckedForTheRefundPeriod() = runTest {
+        val orders = RemoteOrders(listOf(order("today", status = OrderStatus.COMPLETED, createdAt = now)))
+        orders.refundCheck = RefundCheck.Blocked(RefundBlock.EXPIRED)
+        val vm = remoteViewModel(orders)
+        vm.reload()
+
+        vm.onHistorySelected("today")
+
+        assertEquals(emptySet<String>(), vm.uiState.value.refundExpired)
     }
 
     @Test

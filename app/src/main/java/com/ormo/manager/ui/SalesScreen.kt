@@ -165,13 +165,12 @@ fun SalesScreen(
                 textStyle = OrmoType.BodyMdSemibold,
             )
             Spacer(Modifier.weight(1f))
-            ArrowButton(next = false, enabled = true, label = stringResource(R.string.sales_previous)) { move(-1) }
-            Text(periodTitle(period, anchor), style = OrmoType.BodyXlBold, color = OrmoColors.TextStrong)
-            ArrowButton(
-                next = true,
-                enabled = dates.last().isBefore(today),
-                label = stringResource(R.string.sales_next),
-            ) { move(1) }
+            DateStepper(
+                title = periodTitle(period, anchor),
+                canGoNext = dates.last().isBefore(today),
+                onPrevious = { move(-1) },
+                onNext = { move(1) },
+            )
         }
 
         if (load == SalesLoad.Failed || load == SalesLoad.PinRequired) {
@@ -273,6 +272,21 @@ fun SalesScreen(
                 if (period == SalesPeriod.MONTH) BestDays(days, ::openDay) else TopMenus(days)
             }
         }
+    }
+}
+
+/** `<  날짜  >` 이동줄. 매출 조회와 주문 내역이 함께 쓴다(Figma 6.1). */
+@Composable
+internal fun DateStepper(
+    title: String,
+    canGoNext: Boolean,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        ArrowButton(next = false, enabled = true, label = stringResource(R.string.sales_previous), onClick = onPrevious)
+        Text(title, style = OrmoType.BodyXlBold, color = OrmoColors.TextStrong)
+        ArrowButton(next = true, enabled = canGoNext, label = stringResource(R.string.sales_next), onClick = onNext)
     }
 }
 

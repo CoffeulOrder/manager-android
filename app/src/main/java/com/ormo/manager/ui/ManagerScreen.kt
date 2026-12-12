@@ -553,12 +553,16 @@ fun ManagerScreen(
                         } else if (tab == ManagerTab.HISTORY) {
                             HistoryScreen(
                                 orders = state.history,
+                                pastDay = state.pastDay,
+                                now = now,
+                                onDayChosen = viewModel::onHistoryDayChosen,
                                 selectedOrderNo = selectedOrderNo,
                                 onSelect = {
                                     selectedOrderNo = it
                                     it?.let(viewModel::onHistorySelected)
                                 },
                                 onRefund = viewModel::onRefundClick,
+                                refundExpired = state.refundExpired,
                                 offline = state.offline,
                                 bottomInset = persistentSnackHeight,
                             )

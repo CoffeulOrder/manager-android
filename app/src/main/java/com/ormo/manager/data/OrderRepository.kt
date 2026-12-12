@@ -5,6 +5,9 @@ import com.ormo.manager.domain.OrderStatus
 import com.ormo.manager.domain.OrderTransitions
 import com.ormo.manager.domain.RefundReason
 import com.ormo.manager.domain.RejectReason
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -97,6 +100,12 @@ interface OrderRepository {
     /** 끝난 주문(오늘 내역)을 받아 온다. 받지 못했으면 false */
     suspend fun refreshHistory(): Boolean = true
 
+    /**
+     * 그 영업일에 끝난 주문을 받아 [orders]에 채우고 주문번호를 돌려준다(주문 내역의 날짜 선택).
+     * 받지 못했으면 null. 이 목록에는 진행 중인 주문이 없다.
+     */
+    suspend fun loadDay(date: LocalDate): List<String>? = emptyList()
+
     /** 끝난 주문의 환불이 끝났는지 확인해 [orders]에 반영한다. */
     suspend fun loadDetail(orderNo: String) {}
 
@@ -122,6 +131,7 @@ interface OrderRepository {
 /** 앱 메모리에만 저장하는 Repository. 상태 전이 검증은 [OrderTransitions]를 따른다. */
 class InMemoryOrderRepository(
     initial: List<Order> = emptyList(),
+    private val zone: ZoneId = ZoneId.systemDefault(),
     private val clock: () -> Long = System::currentTimeMillis,
 ) : OrderRepository {
 
@@ -134,6 +144,18 @@ class InMemoryOrderRepository(
     override val orders: StateFlow<List<Order>> = state.asStateFlow()
 
     override fun get(orderNo: String): Order? = state.value.firstOrNull { it.orderNo == orderNo }
+
+    /**
+     * 앱 안에는 이 앱이 만든 주문뿐이라, 오늘이 아닌 날은 예시 주문을 채워 보여 준다.
+     * 오늘은 앱 안의 끝난 주문이다.
+     */
+    override suspend fun loadDay(date: LocalDate): List<String> = synchronized(lock) {
+        val today = Instant.ofEpochMilli(clock()).atZone(zone).toLocalDate()
+        if (date.isBefore(today)) MockOrders.endedOn(date, zone).forEach(::add)
+        state.value
+            .filter { !it.status.isOnBoard && Instant.ofEpochMilli(it.createdAt).atZone(zone).toLocalDate() == date }
+            .map { it.orderNo }
+    }
 
     override fun add(order: Order) = synchronized(lock) {
         if (state.value.none { it.orderNo == order.orderNo }) {

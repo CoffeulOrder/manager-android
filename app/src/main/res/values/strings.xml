@@ -9,7 +9,7 @@
     <string name="store_paused">잠시 중지</string>
     <string name="store_closed">마감</string>
     <string name="tab_orders">주문</string>
-    <string name="tab_history">오늘 내역</string>
+    <string name="tab_history">주문 내역</string>
     <string name="tab_menu">메뉴 관리</string>
     <string name="tab_sales">매출</string>
     <string name="tab_settings">설정</string>
@@ -70,7 +70,7 @@
     <string name="card_action_description">%1$d번 주문 %2$s</string>
     <string name="action_refund">환불하기</string>
 
-    <!-- 오늘 내역 -->
+    <!-- 주문 내역 -->
     <string name="filter_all">전체</string>
     <string name="filter_completed">픽업 완료</string>
     <string name="filter_canceled">거절·취소</string>
@@ -99,6 +99,12 @@
     <string name="reason_timeout">시간 초과</string>
     <string name="reason_other">기타</string>
     <string name="empty_history_title">오늘 주문이 아직 없어요</string>
+    <string name="empty_history_day_title">%1$d월 %2$d일에는 주문이 없어요</string>
+    <string name="empty_history_day_body">다른 날짜를 선택해 주세요</string>
+    <string name="history_today">오늘</string>
+    <string name="history_pick_date">날짜 선택</string>
+    <string name="refund_expired_button">환불 기간이 지났어요</string>
+    <string name="history_failed_title">주문 내역을 불러오지 못했어요</string>
     <string name="empty_history_body">픽업 완료 · 거절 · 미수령 주문을 확인해요</string>
     <string name="empty_filter_completed">픽업 완료한 주문이 없어요</string>
     <string name="empty_filter_canceled">거절·취소된 주문이 없어요</string>

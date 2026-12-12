@@ -27,6 +27,24 @@ class InMemoryOrderRepositoryTest {
     private fun repo(vararg orders: Order) = InMemoryOrderRepository(orders.toList()) { 1_000L }
 
     @Test
+    fun loadDay_fillsExampleOrdersForAPastDay_andIsStable() {
+        val zone = java.time.ZoneId.of("Asia/Seoul")
+        val noon = java.time.LocalDate.of(2026, 12, 11).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+        val r = InMemoryOrderRepository(emptyList(), zone) { noon }
+        val day = java.time.LocalDate.of(2026, 12, 10)
+
+        val first = kotlinx.coroutines.runBlocking { r.loadDay(day) }
+        val again = kotlinx.coroutines.runBlocking { r.loadDay(day) }
+
+        assertTrue(first.isNotEmpty())
+        assertEquals("다시 불러도 같은 주문이다", first.sorted(), again.sorted())
+        assertEquals(first.size, r.orders.value.size)
+        assertTrue(first.all { !r.get(it)!!.status.isOnBoard })
+        // 오늘은 예시를 채우지 않는다.
+        assertTrue(kotlinx.coroutines.runBlocking { r.loadDay(java.time.LocalDate.of(2026, 12, 11)) }.isEmpty())
+    }
+
+    @Test
     fun fullFlow_recordsEachTime_andKeepsClosedStatusAfterRefund() {
         val r = repo(order("A"))
         for (to in listOf(OrderStatus.ACCEPTED, OrderStatus.READY, OrderStatus.COMPLETED, OrderStatus.REFUNDED)) {

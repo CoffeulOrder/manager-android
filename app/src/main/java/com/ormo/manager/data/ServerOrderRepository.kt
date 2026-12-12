@@ -269,12 +269,19 @@ class ServerOrderRepository(
 
     /** 오늘 끝난 주문을 내역에서 받아 채운다. 보드에 있는 주문은 [refresh]가 다룬다. */
     override suspend fun refreshHistory(): Boolean {
-        val id = loadedStore ?: return false
-        if (id != storeId()) return false
-        val appliedBefore = applied
         val today = Instant.ofEpochMilli(clock() - offset).atOffset(BUSINESS_ZONE).toLocalDate()
-        val items = history(id, today) ?: return false
-        if (id != loadedStore || appliedBefore != applied) return false
+        return fetchDay(today) != null
+    }
+
+    /** 그 영업일에 끝난 주문을 내역에서 받아 채운다. 오늘이 아닌 날도 같다. 못 받으면 null */
+    override suspend fun loadDay(date: LocalDate): List<String>? = fetchDay(date)?.map { it.orderNo }
+
+    private suspend fun fetchDay(date: LocalDate): List<Order>? {
+        val id = loadedStore ?: return null
+        if (id != storeId()) return null
+        val appliedBefore = applied
+        val items = history(id, date) ?: return null
+        if (id != loadedStore || appliedBefore != applied) return null
 
         val known = state.value.associateBy { it.orderNo }
         val ended = items.mapNotNull { (orderNo, item) ->
@@ -287,7 +294,7 @@ class ServerOrderRepository(
             }
         }.associateBy { it.orderNo }
         state.value = state.value.map { ended[it.orderNo] ?: it } + ended.values.filter { it.orderNo !in known }
-        return true
+        return ended.values.toList()
     }
 
     /**
